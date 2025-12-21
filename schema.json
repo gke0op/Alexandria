@@ -1,0 +1,102 @@
+{
+  "version": "1.1.0",
+  "name": "Alexandria Protocol",
+  "description": "Free, verified 1-minute financial data for backtesting and ML",
+  "motto": "Data Freedom for All",
+  "last_updated": "2025-12-21",
+  "license": "MIT",
+  "format": {
+    "file_type": "parquet",
+    "compression": "zstd",
+    "compression_level": 3,
+    "partitioning": "hive",
+    "partition_columns": [
+      "year",
+      "month",
+      "symbol"
+    ],
+    "timezone": "UTC"
+  },
+  "columns": {
+    "open_time": {
+      "type": "int64",
+      "description": "Unix timestamp in milliseconds"
+    },
+    "open": {
+      "type": "float64",
+      "description": "Opening price"
+    },
+    "high": {
+      "type": "float64",
+      "description": "Highest price"
+    },
+    "low": {
+      "type": "float64",
+      "description": "Lowest price"
+    },
+    "close": {
+      "type": "float64",
+      "description": "Closing price"
+    },
+    "volume": {
+      "type": "float64",
+      "description": "Trading volume"
+    }
+  },
+  "symbols": {
+    "BTCUSDT": {
+      "name": "Bitcoin / Tether",
+      "asset_class": "crypto",
+      "source": "binance",
+      "years": [
+        2017,
+        2024
+      ],
+      "rows": 3879119,
+      "correlation": 0.9995,
+      "direction_agreement": 0.986
+    },
+    "NSXUSD": {
+      "name": "NASDAQ 100 (HistData)",
+      "asset_class": "index",
+      "source": "histdata",
+      "years": [
+        2015,
+        2025
+      ],
+      "rows": 5620405,
+      "correlation": 0.9014,
+      "direction_agreement": 0.878
+    },
+    "USATECHIDXUSD": {
+      "name": "NASDAQ 100 (Dukascopy)",
+      "asset_class": "index",
+      "source": "dukascopy",
+      "years": [
+        2024,
+        2024
+      ],
+      "rows": 17175,
+      "correlation": 0.9167,
+      "direction_agreement": 1.0,
+      "note": "Higher tick resolution, 100% direction agreement"
+    },
+    "USA30IDXUSD": {
+      "name": "Dow Jones Industrial Average",
+      "asset_class": "index",
+      "source": "dukascopy",
+      "years": [
+        2024,
+        2024
+      ],
+      "rows": 17175,
+      "correlation": 0.91,
+      "direction_agreement": 0.889
+    }
+  },
+  "statistics": {
+    "total_symbols": 4,
+    "total_rows": 9533874,
+    "average_correlation": 0.9319
+  }
+}
