@@ -1,102 +1,36 @@
 {
-  "version": "1.1.0",
-  "name": "Alexandria Protocol",
-  "description": "Free, verified 1-minute financial data for backtesting and ML",
-  "motto": "Data Freedom for All",
-  "last_updated": "2025-12-21",
+  "version": "2.0.0",
+  "name": "Alexandria",
+  "description": "Standalone Zig 0.17 financial OHLCV acquisition, live catalog discovery, zero-leakage gap handling, columnar .alx storage, and O(1) streaming indicators",
   "license": "MIT",
   "format": {
-    "file_type": "parquet",
-    "compression": "zstd",
-    "compression_level": 3,
+    "file_type": "alx",
+    "magic": "ALX1",
+    "format_version": 1,
+    "header_bytes": 64,
+    "compression": ["none", "deflate"],
     "partitioning": "hive",
-    "partition_columns": [
-      "year",
-      "month",
-      "symbol"
-    ],
-    "timezone": "UTC"
+    "partition_columns": ["year", "month", "symbol"],
+    "timezone": "UTC",
+    "zero_copy_mmap": "supported when compression == none (little-endian POSIX)"
   },
   "columns": {
-    "open_time": {
-      "type": "int64",
-      "description": "Unix timestamp in milliseconds"
-    },
-    "open": {
-      "type": "float64",
-      "description": "Opening price"
-    },
-    "high": {
-      "type": "float64",
-      "description": "Highest price"
-    },
-    "low": {
-      "type": "float64",
-      "description": "Lowest price"
-    },
-    "close": {
-      "type": "float64",
-      "description": "Closing price"
-    },
-    "volume": {
-      "type": "float64",
-      "description": "Trading volume"
+    "open_time": { "type": "i64", "description": "Unix timestamp in milliseconds (UTC)" },
+    "open": { "type": "f64", "description": "Opening price (NaN on FLAG_MISSING)" },
+    "high": { "type": "f64", "description": "Highest price (NaN on FLAG_MISSING)" },
+    "low": { "type": "f64", "description": "Lowest price (NaN on FLAG_MISSING)" },
+    "close": { "type": "f64", "description": "Closing price (NaN on FLAG_MISSING)" },
+    "volume": { "type": "f64", "description": "Trading volume (0.0 on carry-forward/missing)" },
+    "flags": {
+      "type": "u8",
+      "description": "Per-bar provenance and discontinuity bitmask",
+      "bits": {
+        "0x00": "FLAG_REAL",
+        "0x02": "FLAG_CARRY_FORWARD",
+        "0x04": "FLAG_GAP_BOUNDARY",
+        "0x08": "FLAG_SPLICED",
+        "0x10": "FLAG_MISSING"
+      }
     }
-  },
-  "symbols": {
-    "BTCUSDT": {
-      "name": "Bitcoin / Tether",
-      "asset_class": "crypto",
-      "source": "binance",
-      "years": [
-        2017,
-        2024
-      ],
-      "rows": 3879119,
-      "correlation": 0.9995,
-      "direction_agreement": 0.986
-    },
-    "NSXUSD": {
-      "name": "NASDAQ 100 (HistData)",
-      "asset_class": "index",
-      "source": "histdata",
-      "years": [
-        2015,
-        2025
-      ],
-      "rows": 5620405,
-      "correlation": 0.9014,
-      "direction_agreement": 0.878
-    },
-    "USATECHIDXUSD": {
-      "name": "NASDAQ 100 (Dukascopy)",
-      "asset_class": "index",
-      "source": "dukascopy",
-      "years": [
-        2024,
-        2024
-      ],
-      "rows": 17175,
-      "correlation": 0.9167,
-      "direction_agreement": 1.0,
-      "note": "Higher tick resolution, 100% direction agreement"
-    },
-    "USA30IDXUSD": {
-      "name": "Dow Jones Industrial Average",
-      "asset_class": "index",
-      "source": "dukascopy",
-      "years": [
-        2024,
-        2024
-      ],
-      "rows": 17175,
-      "correlation": 0.91,
-      "direction_agreement": 0.889
-    }
-  },
-  "statistics": {
-    "total_symbols": 4,
-    "total_rows": 9533874,
-    "average_correlation": 0.9319
   }
 }
