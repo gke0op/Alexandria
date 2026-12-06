@@ -136,7 +136,6 @@ pub fn parseDukascopyCatalogJsonp(gpa: Allocator, raw_body: []const u8) !Dukasco
             else => continue,
         };
 
-        // Extract canonical historical_filename or fall back to stripped key
         var norm_key_buf: [64]u8 = undefined;
         const code_slice: []const u8 = if (val_obj.get("historical_filename")) |hf| switch (hf) {
             .string => |s| if (s.len > 0) s else normalizeAlphaNum(entry.key_ptr.*, &norm_key_buf),
@@ -156,7 +155,6 @@ pub fn parseDukascopyCatalogJsonp(gpa: Allocator, raw_body: []const u8) !Dukasco
             else => "",
         } else "";
 
-        // Dukascopy .bi5 integer quotes are stored in 1/10th pip units (pipValue / 10.0)
         const pip_val: f64 = if (val_obj.get("pipValue")) |pv| switch (pv) {
             .float => |f| f,
             .integer => |i| @floatFromInt(i),
@@ -184,7 +182,7 @@ pub fn parseDukascopyCatalogJsonp(gpa: Allocator, raw_body: []const u8) !Dukasco
     return catalog;
 }
 
-/// Fetch live Dukascopy instrument metadata (1,400+ instruments) over HTTPS.
+/// Fetch live Dukascopy instrument metadata (1,600+ instruments) over HTTPS.
 pub fn fetchDukascopyCatalog(io: Io, gpa: Allocator) !DukascopyCatalog {
     var client: http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
@@ -244,9 +242,12 @@ pub fn parseBinanceS3SymbolsXml(gpa: Allocator, xml: []const u8) !std.ArrayList(
     while (std.mem.indexOfPos(u8, xml, pos, prefix_marker)) |m_idx| {
         const sym_start = m_idx + prefix_marker.len;
         const end_idx = std.mem.indexOfPos(u8, xml, sym_start, end_tag) orelse break;
-        const inner = std.mem.trimRight(u8, xml[sym_start..end_idx], "/");
-        if (inner.len > 0 and std.mem.indexOfScalar(u8, inner, '/') == null) {
-            try out.append(gpa, try gpa.dupe(u8, inner));
+        const raw_inner = xml[sym_start..end_idx];
+        if (std.mem.endsWith(u8, raw_inner, "/")) {
+            const inner = raw_inner[0 .. raw_inner.len - 1];
+            if (inner.len > 0 and std.mem.indexOfScalar(u8, inner, '/') == null) {
+                try out.append(gpa, try gpa.dupe(u8, inner));
+            }
         }
         pos = end_idx + end_tag.len;
     }
@@ -362,6 +363,7 @@ test "discovery: parse Binance Vision S3 ListObjectsV2 XML prefixes" {
     const xml =
         \\<?xml version="1.0" encoding="UTF-8"?>
         \\<ListBucketResult>
+        \\  <Prefix>data/spot/monthly/klines/BTC</Prefix>
         \\  <CommonPrefixes><Prefix>data/spot/monthly/klines/BTCUSDC/</Prefix></CommonPrefixes>
         \\  <CommonPrefixes><Prefix>data/spot/monthly/klines/BTCUSDT/</Prefix></CommonPrefixes>
         \\</ListBucketResult>
