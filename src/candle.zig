@@ -1,9 +1,18 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Bitmask flags stored per candle in `CandleSeries.flags`.
+/// Bitmask provenance & discontinuity flags stored per candle in `CandleSeries.flags`.
 pub const FLAG_REAL: u8 = 0x00;
+/// Opt-in simulated bar (e.g. Geometric Brownian Bridge). Never emitted by default repair.
 pub const FLAG_SYNTHETIC: u8 = 0x01;
+/// Strictly causal flat carry-forward bar (O=H=L=C=prev_close, V=0) for short zero-trade lulls.
+pub const FLAG_CARRY_FORWARD: u8 = 0x02;
+/// First real bar immediately following an unfilled discontinuity (session close, weekend, outage).
+pub const FLAG_GAP_BOUNDARY: u8 = 0x04;
+/// Authentic market bar spliced from a secondary fallback source to patch a feed outage.
+pub const FLAG_SPLICED: u8 = 0x08;
+/// Explicit NaN sentinel row emitted on a dense fixed-stride grid (`--mode mask --nan-grid`).
+pub const FLAG_MISSING: u8 = 0x10;
 
 /// Single OHLCV candle (AoS view for streaming parsers and aggregators).
 pub const Candle = struct {
@@ -16,6 +25,7 @@ pub const Candle = struct {
     flags: u8 = FLAG_REAL,
 
     pub fn isValidOhlcv(self: Candle) bool {
+        if ((self.flags & FLAG_MISSING) != 0) return true;
         if (!std.math.isFinite(self.open) or
             !std.math.isFinite(self.high) or
             !std.math.isFinite(self.low) or
@@ -101,6 +111,22 @@ pub const CandleSeries = struct {
         return (self.flags.items[idx] & FLAG_SYNTHETIC) != 0;
     }
 
+    pub fn isCarryForward(self: *const CandleSeries, idx: usize) bool {
+        return (self.flags.items[idx] & FLAG_CARRY_FORWARD) != 0;
+    }
+
+    pub fn isGapBoundary(self: *const CandleSeries, idx: usize) bool {
+        return (self.flags.items[idx] & FLAG_GAP_BOUNDARY) != 0;
+    }
+
+    pub fn isSpliced(self: *const CandleSeries, idx: usize) bool {
+        return (self.flags.items[idx] & FLAG_SPLICED) != 0;
+    }
+
+    pub fn isMissing(self: *const CandleSeries, idx: usize) bool {
+        return (self.flags.items[idx] & FLAG_MISSING) != 0;
+    }
+
     pub fn syntheticCount(self: *const CandleSeries) usize {
         var count: usize = 0;
         for (self.flags.items) |f| {
@@ -151,6 +177,10 @@ pub const CandleSeries = struct {
         gap_count: usize = 0,
         missing_bars: usize = 0,
         synthetic_count: usize = 0,
+        carry_forward_count: usize = 0,
+        gap_boundary_count: usize = 0,
+        spliced_count: usize = 0,
+        missing_sentinel_count: usize = 0,
     };
 
     pub fn inspect(self: *const CandleSeries, interval_ms: i64) ValidationReport {
@@ -162,6 +192,10 @@ pub const CandleSeries = struct {
             const c = self.get(i);
             if (!c.isValidOhlcv()) report.invalid_ohlc_count += 1;
             if ((c.flags & FLAG_SYNTHETIC) != 0) report.synthetic_count += 1;
+            if ((c.flags & FLAG_CARRY_FORWARD) != 0) report.carry_forward_count += 1;
+            if ((c.flags & FLAG_GAP_BOUNDARY) != 0) report.gap_boundary_count += 1;
+            if ((c.flags & FLAG_SPLICED) != 0) report.spliced_count += 1;
+            if ((c.flags & FLAG_MISSING) != 0) report.missing_sentinel_count += 1;
             if (i > 0) {
                 const delta = c.open_time - self.open_time.items[i - 1];
                 if (delta <= 0) {

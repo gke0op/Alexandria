@@ -1,7 +1,30 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const candle = @import("candle.zig");
 
 const nan = std.math.nan(f64);
+
+/// How stateful indicators respond to `FLAG_GAP_BOUNDARY` / `FLAG_MISSING` bars.
+pub const OnGap = enum {
+    /// Reset indicator warm-up state cleanly at any discontinuity boundary or missing sentinel.
+    /// Prevents overnight/outage jumps from corrupting returns, RSI, EMA, MACD, or volatility bands.
+    reset,
+    /// Treat bars as contiguous regardless of gap boundary flags (only skipping explicit NaN values).
+    ignore,
+};
+
+inline fn isBoundaryOrMissing(flags: ?[]const u8, idx: usize, on_gap: OnGap) struct { reset_before: bool, missing: bool } {
+    if (flags) |fl| {
+        const f = fl[idx];
+        const missing = (f & candle.FLAG_MISSING) != 0;
+        const boundary = (f & candle.FLAG_GAP_BOUNDARY) != 0;
+        return .{
+            .reset_before = (on_gap == .reset) and (boundary or missing),
+            .missing = missing,
+        };
+    }
+    return .{ .reset_before = false, .missing = false };
+}
 
 /// O(1) stateful streaming Simple Moving Average.
 /// Uses periodic exact resynchronization to prevent floating-point drift over millions of bars.
@@ -25,7 +48,18 @@ pub const Sma = struct {
         self.* = undefined;
     }
 
+    pub fn reset(self: *Sma) void {
+        self.pos = 0;
+        self.count = 0;
+        self.sum = 0.0;
+        self.updates_since_resync = 0;
+    }
+
     pub fn update(self: *Sma, value: f64) f64 {
+        if (std.math.isNan(value)) {
+            self.reset();
+            return nan;
+        }
         if (self.count < self.period) {
             self.buf[self.pos] = value;
             self.sum += value;
@@ -51,11 +85,24 @@ pub const Sma = struct {
     }
 
     pub fn computeSlice(gpa: Allocator, input: []const f64, period: usize, out: []f64) !void {
+        return computeSliceWithFlags(gpa, input, null, .ignore, period, out);
+    }
+
+    pub fn computeSliceWithFlags(
+        gpa: Allocator,
+        input: []const f64,
+        flags: ?[]const u8,
+        on_gap: OnGap,
+        period: usize,
+        out: []f64,
+    ) !void {
         std.debug.assert(input.len == out.len);
         var sma = try Sma.init(gpa, period);
         defer sma.deinit(gpa);
         for (input, 0..) |x, i| {
-            out[i] = sma.update(x);
+            const g = isBoundaryOrMissing(flags, i, on_gap);
+            if (g.reset_before) sma.reset();
+            out[i] = if (g.missing) nan else sma.update(x);
         }
     }
 };
@@ -79,8 +126,17 @@ pub const Ema = struct {
         };
     }
 
+    pub fn reset(self: *Ema) void {
+        self.count = 0;
+        self.seed_sum = 0.0;
+        self.value = nan;
+    }
+
     pub fn update(self: *Ema, x: f64) f64 {
-        if (std.math.isNan(x)) return nan;
+        if (std.math.isNan(x)) {
+            self.reset();
+            return nan;
+        }
         self.count += 1;
         if (self.count < self.period) {
             self.seed_sum += x;
@@ -96,10 +152,22 @@ pub const Ema = struct {
     }
 
     pub fn computeSlice(input: []const f64, period: usize, out: []f64) !void {
+        return computeSliceWithFlags(input, null, .ignore, period, out);
+    }
+
+    pub fn computeSliceWithFlags(
+        input: []const f64,
+        flags: ?[]const u8,
+        on_gap: OnGap,
+        period: usize,
+        out: []f64,
+    ) !void {
         std.debug.assert(input.len == out.len);
         var ema = try Ema.init(period);
         for (input, 0..) |x, i| {
-            out[i] = ema.update(x);
+            const g = isBoundaryOrMissing(flags, i, on_gap);
+            if (g.reset_before) ema.reset();
+            out[i] = if (g.missing) nan else ema.update(x);
         }
     }
 };
@@ -120,7 +188,21 @@ pub const Rsi = struct {
         return .{ .period = period };
     }
 
+    pub fn reset(self: *Rsi) void {
+        self.has_prev = false;
+        self.prev = 0.0;
+        self.delta_count = 0;
+        self.sum_gain = 0.0;
+        self.sum_loss = 0.0;
+        self.avg_gain = 0.0;
+        self.avg_loss = 0.0;
+    }
+
     pub fn update(self: *Rsi, x: f64) f64 {
+        if (std.math.isNan(x)) {
+            self.reset();
+            return nan;
+        }
         if (!self.has_prev) {
             self.prev = x;
             self.has_prev = true;
@@ -159,10 +241,22 @@ pub const Rsi = struct {
     }
 
     pub fn computeSlice(input: []const f64, period: usize, out: []f64) !void {
+        return computeSliceWithFlags(input, null, .ignore, period, out);
+    }
+
+    pub fn computeSliceWithFlags(
+        input: []const f64,
+        flags: ?[]const u8,
+        on_gap: OnGap,
+        period: usize,
+        out: []f64,
+    ) !void {
         std.debug.assert(input.len == out.len);
         var rsi = try Rsi.init(period);
         for (input, 0..) |x, i| {
-            out[i] = rsi.update(x);
+            const g = isBoundaryOrMissing(flags, i, on_gap);
+            if (g.reset_before) rsi.reset();
+            out[i] = if (g.missing) nan else rsi.update(x);
         }
     }
 };
@@ -188,7 +282,17 @@ pub const Macd = struct {
         };
     }
 
+    pub fn reset(self: *Macd) void {
+        self.fast.reset();
+        self.slow.reset();
+        self.signal.reset();
+    }
+
     pub fn update(self: *Macd, x: f64) MacdValue {
+        if (std.math.isNan(x)) {
+            self.reset();
+            return .{ .macd = nan, .signal = nan, .histogram = nan };
+        }
         const f = self.fast.update(x);
         const s = self.slow.update(x);
         if (std.math.isNan(f) or std.math.isNan(s)) {
@@ -213,13 +317,35 @@ pub const Macd = struct {
         out_signal: []f64,
         out_hist: []f64,
     ) !void {
+        return computeSliceWithFlags(input, null, .ignore, fast_period, slow_period, signal_period, out_macd, out_signal, out_hist);
+    }
+
+    pub fn computeSliceWithFlags(
+        input: []const f64,
+        flags: ?[]const u8,
+        on_gap: OnGap,
+        fast_period: usize,
+        slow_period: usize,
+        signal_period: usize,
+        out_macd: []f64,
+        out_signal: []f64,
+        out_hist: []f64,
+    ) !void {
         std.debug.assert(input.len == out_macd.len and input.len == out_signal.len and input.len == out_hist.len);
         var m = try Macd.init(fast_period, slow_period, signal_period);
         for (input, 0..) |x, i| {
-            const v = m.update(x);
-            out_macd[i] = v.macd;
-            out_signal[i] = v.signal;
-            out_hist[i] = v.histogram;
+            const g = isBoundaryOrMissing(flags, i, on_gap);
+            if (g.reset_before) m.reset();
+            if (g.missing) {
+                out_macd[i] = nan;
+                out_signal[i] = nan;
+                out_hist[i] = nan;
+            } else {
+                const v = m.update(x);
+                out_macd[i] = v.macd;
+                out_signal[i] = v.signal;
+                out_hist[i] = v.histogram;
+            }
         }
     }
 };
@@ -261,6 +387,16 @@ pub const Bbands = struct {
         self.* = undefined;
     }
 
+    pub fn reset(self: *Bbands) void {
+        self.pos = 0;
+        self.count = 0;
+        self.anchor = 0.0;
+        self.has_anchor = false;
+        self.sum_d = 0.0;
+        self.sum_d2 = 0.0;
+        self.updates_since_resync = 0;
+    }
+
     fn resync(self: *Bbands) void {
         const p_f: f64 = @floatFromInt(self.period);
         var mean: f64 = 0.0;
@@ -280,6 +416,10 @@ pub const Bbands = struct {
     }
 
     pub fn update(self: *Bbands, x: f64) BbandsValue {
+        if (std.math.isNan(x)) {
+            self.reset();
+            return .{ .upper = nan, .middle = nan, .lower = nan };
+        }
         if (!self.has_anchor) {
             self.anchor = x;
             self.has_anchor = true;
@@ -329,14 +469,36 @@ pub const Bbands = struct {
         out_middle: []f64,
         out_lower: []f64,
     ) !void {
+        return computeSliceWithFlags(gpa, input, null, .ignore, period, std_mult, out_upper, out_middle, out_lower);
+    }
+
+    pub fn computeSliceWithFlags(
+        gpa: Allocator,
+        input: []const f64,
+        flags: ?[]const u8,
+        on_gap: OnGap,
+        period: usize,
+        std_mult: f64,
+        out_upper: []f64,
+        out_middle: []f64,
+        out_lower: []f64,
+    ) !void {
         std.debug.assert(input.len == out_upper.len and input.len == out_middle.len and input.len == out_lower.len);
         var bb = try Bbands.init(gpa, period, std_mult);
         defer bb.deinit(gpa);
         for (input, 0..) |x, i| {
-            const v = bb.update(x);
-            out_upper[i] = v.upper;
-            out_middle[i] = v.middle;
-            out_lower[i] = v.lower;
+            const g = isBoundaryOrMissing(flags, i, on_gap);
+            if (g.reset_before) bb.reset();
+            if (g.missing) {
+                out_upper[i] = nan;
+                out_middle[i] = nan;
+                out_lower[i] = nan;
+            } else {
+                const v = bb.update(x);
+                out_upper[i] = v.upper;
+                out_middle[i] = v.middle;
+                out_lower[i] = v.lower;
+            }
         }
     }
 };
@@ -396,7 +558,7 @@ pub fn parseSpecList(gpa: Allocator, spec_str: []const u8) ![]IndicatorSpec {
 }
 
 // ============================================================================
-// Reference Vector Accuracy Tests (< 1e-9 absolute error)
+// Reference Vector Accuracy & Gap-Boundary Reset Tests
 // ============================================================================
 
 test "indicators: SMA reference accuracy < 1e-9" {
@@ -415,12 +577,6 @@ test "indicators: SMA reference accuracy < 1e-9" {
 }
 
 test "indicators: EMA reference accuracy < 1e-9" {
-    // Period = 3 => alpha = 2 / 4 = 0.5
-    // Prices: 22.27, 22.19, 22.08, 22.17, 22.18, 22.13
-    // idx 2: SMA(3) = (22.27 + 22.19 + 22.08) / 3 = 22.18
-    // idx 3: 0.5*22.17 + 0.5*22.18 = 22.175
-    // idx 4: 0.5*22.18 + 0.5*22.175 = 22.1775
-    // idx 5: 0.5*22.13 + 0.5*22.1775 = 22.15375
     const prices = [_]f64{ 22.27, 22.19, 22.08, 22.17, 22.18, 22.13 };
     var out: [prices.len]f64 = undefined;
     try Ema.computeSlice(&prices, 3, &out);
@@ -434,7 +590,6 @@ test "indicators: EMA reference accuracy < 1e-9" {
 }
 
 test "indicators: Wilder RSI reference vector < 1e-9" {
-    // Classic J. Welles Wilder (1978) 14-period RSI textbook dataset
     const prices = [_]f64{
         44.34, 44.09, 44.15, 43.61, 44.33, 44.83, 45.10, 45.42, 45.84, 46.08,
         45.89, 46.03, 45.61, 46.28, 46.28, 46.00, 46.03, 46.41, 46.22, 45.64,
@@ -444,18 +599,14 @@ test "indicators: Wilder RSI reference vector < 1e-9" {
 
     for (0..14) |i| try std.testing.expect(std.math.isNan(out[i]));
 
-    // Exact double-precision Wilder values verified analytically:
-    // idx 14: sum_gain = 3.34, sum_loss = 1.40 => avg_g = 3.34/14, avg_l = 1.40/14 => RS = 3.34/1.40
     const exp14 = 100.0 - 100.0 / (1.0 + (3.34 / 1.40));
     try std.testing.expectApproxEqAbs(exp14, out[14], 1e-11);
 
-    // idx 15: diff = -0.28 => avg_g = (3.34/14)*13/14, avg_l = ((1.40/14)*13 + 0.28)/14
     const ag15 = (3.34 / 14.0) * 13.0 / 14.0;
     const al15 = ((1.40 / 14.0) * 13.0 + 0.28) / 14.0;
     const exp15 = 100.0 - 100.0 / (1.0 + ag15 / al15);
     try std.testing.expectApproxEqAbs(exp15, out[15], 1e-11);
 
-    // idx 16: diff = +0.03
     const ag16 = (ag15 * 13.0 + 0.03) / 14.0;
     const al16 = (al15 * 13.0) / 14.0;
     const exp16 = 100.0 - 100.0 / (1.0 + ag16 / al16);
@@ -463,17 +614,12 @@ test "indicators: Wilder RSI reference vector < 1e-9" {
 }
 
 test "indicators: MACD reference vector < 1e-9" {
-    // Fast=2 (alpha=2/3), Slow=4 (alpha=2/5=0.4), Signal=2 (alpha=2/3)
     const prices = [_]f64{ 10.0, 12.0, 14.0, 16.0, 18.0, 20.0 };
     var m: [prices.len]f64 = undefined;
     var s: [prices.len]f64 = undefined;
     var h: [prices.len]f64 = undefined;
     try Macd.computeSlice(&prices, 2, 4, 2, &m, &s, &h);
 
-    // Fast EMA(2): idx1=11, idx2=13, idx3=15, idx4=17, idx5=19
-    // Slow EMA(4): idx3=13, idx4=0.4*18+0.6*13=15.0, idx5=0.4*20+0.6*15=17.0
-    // MACD: idx3=15-13=2.0, idx4=17-15=2.0, idx5=19-17=2.0
-    // Signal(2) of MACD: idx4=(2+2)/2=2.0, idx5=2.0
     try std.testing.expect(std.math.isNan(m[2]));
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), m[3], 1e-12);
     try std.testing.expect(std.math.isNan(s[3]));
@@ -487,15 +633,12 @@ test "indicators: MACD reference vector < 1e-9" {
 
 test "indicators: Bollinger Bands reference & high-price numerical stability < 1e-9" {
     const gpa = std.testing.allocator;
-    // High-price series around $100,000 where naive E[X^2] - E[X]^2 loses precision
     const prices = [_]f64{ 100_000.0, 100_002.0, 100_004.0, 100_006.0, 100_008.0 };
     var up: [prices.len]f64 = undefined;
     var mid: [prices.len]f64 = undefined;
     var lo: [prices.len]f64 = undefined;
     try Bbands.computeSlice(gpa, &prices, 4, 2.0, &up, &mid, &lo);
 
-    // Window [100000, 100002, 100004, 100006]: mean = 100003, diffs = [-3, -1, 1, 3]
-    // pop var = (9 + 1 + 1 + 9) / 4 = 5.0 => std = sqrt(5)
     const exp_sd = @sqrt(@as(f64, 5.0));
     try std.testing.expect(std.math.isNan(mid[2]));
     try std.testing.expectApproxEqAbs(@as(f64, 100_003.0), mid[3], 1e-12);
@@ -505,4 +648,30 @@ test "indicators: Bollinger Bands reference & high-price numerical stability < 1
     try std.testing.expectApproxEqAbs(@as(f64, 100_005.0), mid[4], 1e-12);
     try std.testing.expectApproxEqAbs(100_005.0 + 2.0 * exp_sd, up[4], 1e-11);
     try std.testing.expectApproxEqAbs(100_005.0 - 2.0 * exp_sd, lo[4], 1e-11);
+}
+
+test "indicators: gap-boundary reset prevents cross-gap return contamination" {
+    const gpa = std.testing.allocator;
+    const prices = [_]f64{ 100.0, 101.0, 102.0, 500.0, 501.0, 502.0 };
+    const flags = [_]u8{ 0, 0, 0, candle.FLAG_GAP_BOUNDARY, 0, 0 };
+
+    var ema_out: [6]f64 = undefined;
+    try Ema.computeSliceWithFlags(&prices, &flags, .reset, 3, &ema_out);
+    try std.testing.expectApproxEqAbs(@as(f64, 101.0), ema_out[2], 1e-12);
+    try std.testing.expect(std.math.isNan(ema_out[3]));
+    try std.testing.expect(std.math.isNan(ema_out[4]));
+    try std.testing.expectApproxEqAbs(@as(f64, 501.0), ema_out[5], 1e-12);
+
+    var sma_out: [6]f64 = undefined;
+    try Sma.computeSliceWithFlags(gpa, &prices, &flags, .reset, 3, &sma_out);
+    try std.testing.expect(std.math.isNan(sma_out[3]));
+    try std.testing.expect(std.math.isNan(sma_out[4]));
+    try std.testing.expectApproxEqAbs(@as(f64, 501.0), sma_out[5], 1e-12);
+
+    var rsi_out: [6]f64 = undefined;
+    try Rsi.computeSliceWithFlags(&prices, &flags, .reset, 2, &rsi_out);
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), rsi_out[2], 1e-12);
+    try std.testing.expect(std.math.isNan(rsi_out[3]));
+    try std.testing.expect(std.math.isNan(rsi_out[4]));
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), rsi_out[5], 1e-12);
 }

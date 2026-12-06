@@ -102,7 +102,6 @@ pub const AlxDataset = struct {
 };
 
 fn computeUncompressedPayloadBytes(row_count: usize, extra_col_count: usize) u64 {
-    // 1x i64 + 5x f64 + 1x u8 = 49 bytes per row
     const base: u64 = @as(u64, row_count) * (8 * 6 + 1);
     const extra: u64 = @as(u64, extra_col_count) * (32 + @as(u64, row_count) * 8);
     return base + extra;
@@ -299,8 +298,6 @@ pub fn readAlx(io: Io, gpa: Allocator, path: []const u8) !AlxDataset {
 }
 
 /// Zero-copy read-only mmap view for uncompressed `.alx` files (`Compression.none`).
-/// Column slices point directly into the mapped pages with 8-byte alignment guaranteed
-/// by the 64-byte header.
 pub const MmapAlxView = struct {
     mapped: []align(std.heap.page_size_min) const u8,
     header: Header,
@@ -372,8 +369,6 @@ pub const MmapAlxView = struct {
 
 /// Write series into Hive-partitioned directory layout:
 /// `<base_dir>/year=YYYY/month=MM/symbol=<SYMBOL>/part-0.alx`
-/// Returns the owned path string written (single partition when all rows share year/month,
-/// or the last partition written).
 pub fn writeHivePartition(
     io: Io,
     gpa: Allocator,
@@ -395,13 +390,26 @@ pub fn writeHivePartition(
     return out_path;
 }
 
-/// Stream CSV export to any `Io.Writer`.
+fn writeCsvFloat(w: *Io.Writer, v: f64) !void {
+    if (std.math.isNan(v)) return;
+    try w.print("{d}", .{v});
+}
+
+fn writeJsonFloat(w: *Io.Writer, v: f64) !void {
+    if (std.math.isNan(v)) {
+        try w.writeAll("null");
+    } else {
+        try w.print("{d}", .{v});
+    }
+}
+
+/// Stream CSV export to any `Io.Writer` (includes `flags` provenance bitmask).
 pub fn exportCsv(
     w: *Io.Writer,
     series: *const CandleSeries,
     extra_cols: []const ExtraColumn,
 ) !void {
-    try w.writeAll("open_time,open,high,low,close,volume,synthetic");
+    try w.writeAll("open_time,open,high,low,close,volume,flags");
     for (extra_cols) |ec| {
         try w.writeByte(',');
         try w.writeAll(ec.name);
@@ -410,15 +418,17 @@ pub fn exportCsv(
 
     const n = series.len();
     for (0..n) |i| {
-        try w.print("{d},{d},{d},{d},{d},{d},{d}", .{
-            series.open_time.items[i],
-            series.open.items[i],
-            series.high.items[i],
-            series.low.items[i],
-            series.close.items[i],
-            series.volume.items[i],
-            @intFromBool(series.isSynthetic(i)),
-        });
+        try w.print("{d},", .{series.open_time.items[i]});
+        try writeCsvFloat(w, series.open.items[i]);
+        try w.writeByte(',');
+        try writeCsvFloat(w, series.high.items[i]);
+        try w.writeByte(',');
+        try writeCsvFloat(w, series.low.items[i]);
+        try w.writeByte(',');
+        try writeCsvFloat(w, series.close.items[i]);
+        try w.writeByte(',');
+        try writeCsvFloat(w, series.volume.items[i]);
+        try w.print(",{d}", .{series.flags.items[i]});
         for (extra_cols) |ec| {
             const v = ec.values[i];
             if (std.math.isNan(v)) {
@@ -431,7 +441,7 @@ pub fn exportCsv(
     }
 }
 
-/// Stream JSONL export to any `Io.Writer`.
+/// Stream JSONL export to any `Io.Writer` (includes `flags` provenance bitmask and JSON-safe nulls for NaN).
 pub fn exportJsonl(
     w: *Io.Writer,
     series: *const CandleSeries,
@@ -439,15 +449,17 @@ pub fn exportJsonl(
 ) !void {
     const n = series.len();
     for (0..n) |i| {
-        try w.print("{{\"open_time\":{d},\"open\":{d},\"high\":{d},\"low\":{d},\"close\":{d},\"volume\":{d},\"synthetic\":{}", .{
-            series.open_time.items[i],
-            series.open.items[i],
-            series.high.items[i],
-            series.low.items[i],
-            series.close.items[i],
-            series.volume.items[i],
-            series.isSynthetic(i),
-        });
+        try w.print("{{\"open_time\":{d},\"open\":", .{series.open_time.items[i]});
+        try writeJsonFloat(w, series.open.items[i]);
+        try w.writeAll(",\"high\":");
+        try writeJsonFloat(w, series.high.items[i]);
+        try w.writeAll(",\"low\":");
+        try writeJsonFloat(w, series.low.items[i]);
+        try w.writeAll(",\"close\":");
+        try writeJsonFloat(w, series.close.items[i]);
+        try w.writeAll(",\"volume\":");
+        try writeJsonFloat(w, series.volume.items[i]);
+        try w.print(",\"flags\":{d}", .{series.flags.items[i]});
         for (extra_cols) |ec| {
             const v = ec.values[i];
             if (std.math.isNan(v)) {
@@ -478,7 +490,7 @@ test "store: .alx deflate & uncompressed mmap roundtrip" {
             .low = base - 0.75,
             .close = base + 0.5,
             .volume = 42.0,
-            .flags = if (i % 7 == 0) candle.FLAG_SYNTHETIC else candle.FLAG_REAL,
+            .flags = if (i % 7 == 0) candle.FLAG_GAP_BOUNDARY else candle.FLAG_REAL,
         });
     }
 
@@ -506,7 +518,6 @@ test "store: .alx deflate & uncompressed mmap roundtrip" {
         try std.testing.expectEqual(extra_vals[i], ds.extra_cols[0].values[i]);
     }
 
-    // Uncompressed zero-copy mmap verification
     try writeAlx(io, gpa, p_raw, "BTCUSDT", 60_000, &s, &.{}, .none);
     var mv = try MmapAlxView.openFile(io, p_raw);
     defer mv.deinit();
