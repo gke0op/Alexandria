@@ -272,8 +272,12 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
         defer gpa.free(out_path);
 
         try out.print(
-            "[auto -> dukascopy] {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ({d}h ok, {d}h empty, {d}h err) in {d:.1} ms -> {s}\n",
-            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, masked.len(), fstats.hours_fetched, fstats.hours_empty, fstats.hours_failed, elapsed_ms, out_path },
+            "[auto -> dukascopy] {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ",
+            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, masked.len() },
+        );
+        try out.print(
+            "({d}h ok, {d}h empty, {d}h err) in {d:.1} ms -> {s}\n",
+            .{ fstats.hours_fetched, fstats.hours_empty, fstats.hours_failed, elapsed_ms, out_path },
         );
     } else if (std.mem.eql(u8, source, "binance")) {
         const ms = month_str orelse {
@@ -321,8 +325,12 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
 
         const rep = series.inspect(interval_ms);
         try out.print(
-            "Fetched Dukascopy {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ({d}h ok, {d}h empty, {d}h err) in {d:.1} ms | invalid_ohlc={d} -> {s}\n",
-            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, series.len(), fstats.hours_fetched, fstats.hours_empty, fstats.hours_failed, elapsed_ms, out_path },
+            "Fetched Dukascopy {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ",
+            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, series.len() },
+        );
+        try out.print(
+            "({d}h ok, {d}h empty, {d}h err) in {d:.1} ms | invalid_ohlc={d} -> {s}\n",
+            .{ fstats.hours_fetched, fstats.hours_empty, fstats.hours_failed, elapsed_ms, rep.invalid_ohlc_count, out_path },
         );
     } else {
         try out.print("Unknown fetch source: {s} (expected auto|binance|dukascopy)\n", .{source});
