@@ -1,10 +1,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const candle = @import("candle.zig");
-const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
 
-/// Gap handling policy.
+/// Zero-leakage gap handling policy.
 ///
 /// - `mask` (default): Zero fabrication, zero look-ahead. Tags the first real bar after any
 ///   discontinuity with `FLAG_GAP_BOUNDARY` (and optionally emits fixed-stride `NaN` sentinel
@@ -12,13 +11,9 @@ const CandleSeries = candle.CandleSeries;
 /// - `carry`: Strictly causal flat carry-forward (`O=H=L=C=prev_close`, `volume=0`,
 ///   `FLAG_CARRY_FORWARD`) ONLY for short illiquid lulls `<= max_gap_bars`. Longer gaps
 ///   (session closes, weekends, outages) are left untouched and tagged `FLAG_GAP_BOUNDARY`.
-/// - `bridge`: Opt-in simulation only — seeded correlated Geometric Brownian Bridge in
-///   log-price space (`FLAG_SYNTHETIC`). Conditions on post-gap price, so never use for
-///   causal backtesting or ML feature generation.
 pub const GapMode = enum {
     mask,
     carry,
-    bridge,
 };
 
 pub const RepairOptions = struct {
@@ -26,9 +21,6 @@ pub const RepairOptions = struct {
     interval_ms: i64 = 60_000,
     max_gap_bars: usize = 5,
     emit_nan_grid: bool = false,
-    lookback: usize = 100,
-    seed: u64 = 42,
-    wick_scale: f64 = 0.25,
 };
 
 pub const RepairStats = struct {
@@ -44,79 +36,30 @@ pub const SpliceStats = struct {
     residual_boundaries: usize = 0,
 };
 
-/// Compute local realized volatility (sample std dev of consecutive log returns)
-/// over up to `lookback` bars ending at `end_idx` (inclusive).
-pub fn localLogVolatility(closes: []const f64, end_idx: usize, lookback: usize) f64 {
-    if (closes.len < 2 or end_idx == 0) return 0.0;
-    const clamped_end = @min(end_idx, closes.len - 1);
-    const start_idx = if (clamped_end >= lookback) clamped_end - lookback else 0;
+const SortedView = struct {
+    owned_copy: CandleSeries = .empty,
+    ptr: *const CandleSeries,
 
-    var count: usize = 0;
-    var mean: f64 = 0.0;
-    var m2: f64 = 0.0;
-
-    var i: usize = start_idx + 1;
-    while (i <= clamped_end) : (i += 1) {
-        const p0 = closes[i - 1];
-        const p1 = closes[i];
-        if (p0 <= 0.0 or p1 <= 0.0 or !std.math.isFinite(p0) or !std.math.isFinite(p1)) continue;
-        const r = @log(p1 / p0);
-        if (!std.math.isFinite(r)) continue;
-        count += 1;
-        const delta = r - mean;
-        mean += delta / @as(f64, @floatFromInt(count));
-        const delta2 = r - mean;
-        m2 += delta * delta2;
+    fn init(gpa: Allocator, input: *const CandleSeries) !SortedView {
+        if (input.isSorted()) return .{ .ptr = input };
+        var copy: CandleSeries = .empty;
+        errdefer copy.deinit(gpa);
+        try copy.ensureTotalCapacity(gpa, input.len());
+        for (0..input.len()) |i| try copy.append(gpa, input.get(i));
+        try copy.sortByTime(gpa);
+        return .{ .owned_copy = copy, .ptr = undefined };
     }
 
-    if (count < 2) return 0.0;
-    const variance = m2 / @as(f64, @floatFromInt(count - 1));
-    return @sqrt(@max(0.0, variance));
-}
-
-/// Generate a correlated Geometric Brownian Bridge in log-price space (simulation / stress-test only).
-pub fn generateGeometricBridge(
-    start_price: f64,
-    end_price: f64,
-    sigma: f64,
-    rand: std.Random,
-    out_prices: []f64,
-) void {
-    const n_steps = out_prices.len;
-    if (n_steps == 0) return;
-
-    const total_steps = n_steps + 1;
-    const t_total: f64 = @floatFromInt(total_steps);
-
-    if (start_price <= 0.0 or end_price <= 0.0) {
-        for (0..n_steps) |idx| {
-            const frac = @as(f64, @floatFromInt(idx + 1)) / t_total;
-            out_prices[idx] = start_price + frac * (end_price - start_price);
-        }
-        return;
+    fn series(self: *const SortedView) *const CandleSeries {
+        return if (self.owned_copy.len() > 0) &self.owned_copy else self.ptr;
     }
 
-    const log_a = @log(start_price);
-    const log_b = @log(end_price);
-    const log_diff = log_b - log_a;
-
-    var w: f64 = 0.0;
-    for (0..n_steps) |idx| {
-        w += rand.floatNorm(f64);
-        out_prices[idx] = w;
+    fn deinit(self: *SortedView, gpa: Allocator) void {
+        self.owned_copy.deinit(gpa);
     }
-    const w_t = w + rand.floatNorm(f64);
+};
 
-    const inv_t = 1.0 / t_total;
-    for (0..n_steps) |idx| {
-        const frac = @as(f64, @floatFromInt(idx + 1)) * inv_t;
-        const bridge = out_prices[idx] - frac * w_t;
-        const log_p = log_a + frac * log_diff + sigma * bridge;
-        out_prices[idx] = @exp(log_p);
-    }
-}
-
-/// Apply the configured gap policy (`mask`, `carry`, or opt-in `bridge`) to `input`.
+/// Apply the configured zero-leakage gap policy (`mask` or causal `carry`) to `input`.
 pub fn repairSeries(
     gpa: Allocator,
     input: *const CandleSeries,
@@ -132,14 +75,9 @@ pub fn repairSeries(
         return result;
     }
 
-    var sorted_copy: CandleSeries = .empty;
-    defer sorted_copy.deinit(gpa);
-    const src: *const CandleSeries = if (input.isSorted()) input else blk: {
-        try sorted_copy.ensureTotalCapacity(gpa, n);
-        for (0..n) |i| try sorted_copy.append(gpa, input.get(i));
-        try sorted_copy.sortByTime(gpa);
-        break :blk &sorted_copy;
-    };
+    var sv = try SortedView.init(gpa, input);
+    defer sv.deinit(gpa);
+    const src = sv.series();
 
     const interval_ms = opts.interval_ms;
     const gap_threshold = @divTrunc(interval_ms * 3, 2);
@@ -158,20 +96,14 @@ pub fn repairSeries(
                     .carry => if (missing <= opts.max_gap_bars) {
                         total_insert += missing;
                     },
-                    .bridge => total_insert += missing,
                 }
             }
         }
     }
     try result.ensureTotalCapacity(gpa, n + total_insert);
 
-    var prng = std.Random.Xoshiro256.init(opts.seed);
-    const rand = prng.random();
     const nan = std.math.nan(f64);
-
     var stats: RepairStats = .{};
-    var scratch: std.ArrayList(f64) = .empty;
-    defer scratch.deinit(gpa);
 
     try result.append(gpa, src.get(0));
 
@@ -226,41 +158,6 @@ pub fn repairSeries(
                             stats.gaps_marked_boundary += 1;
                         }
                     },
-                    .bridge => {
-                        try scratch.resize(gpa, n_missing);
-                        const sigma = localLogVolatility(src.close.items, i - 1, opts.lookback);
-                        generateGeometricBridge(prev.close, curr.open, sigma, rand, scratch.items);
-
-                        var prev_close = prev.close;
-                        for (0..n_missing) |k| {
-                            const syn_open = prev_close;
-                            const syn_close = scratch.items[k];
-                            const hi_base = @max(syn_open, syn_close);
-                            const lo_base = @min(syn_open, syn_close);
-
-                            var syn_high = hi_base;
-                            var syn_low = lo_base;
-                            if (sigma > 0.0 and opts.wick_scale > 0.0) {
-                                const hi_wick = @abs(rand.floatNorm(f64)) * opts.wick_scale * sigma;
-                                const lo_wick = @abs(rand.floatNorm(f64)) * opts.wick_scale * sigma;
-                                syn_high = hi_base * @exp(hi_wick);
-                                syn_low = lo_base * @exp(-lo_wick);
-                            }
-
-                            try result.append(gpa, .{
-                                .open_time = prev.open_time + @as(i64, @intCast(k + 1)) * interval_ms,
-                                .open = syn_open,
-                                .high = syn_high,
-                                .low = syn_low,
-                                .close = syn_close,
-                                .volume = 0.0,
-                                .flags = candle.FLAG_SYNTHETIC,
-                            });
-                            prev_close = syn_close;
-                        }
-                        stats.gaps_repaired += 1;
-                        stats.candles_inserted += n_missing;
-                    },
                 }
             }
         }
@@ -291,23 +188,13 @@ pub fn spliceSeries(
         return result;
     }
 
-    var p_copy: CandleSeries = .empty;
-    defer p_copy.deinit(gpa);
-    const p_src: *const CandleSeries = if (primary.isSorted()) primary else blk: {
-        try p_copy.ensureTotalCapacity(gpa, n);
-        for (0..n) |i| try p_copy.append(gpa, primary.get(i));
-        try p_copy.sortByTime(gpa);
-        break :blk &p_copy;
-    };
+    var p_sv = try SortedView.init(gpa, primary);
+    defer p_sv.deinit(gpa);
+    const p_src = p_sv.series();
 
-    var f_copy: CandleSeries = .empty;
-    defer f_copy.deinit(gpa);
-    const f_src: *const CandleSeries = if (fallback.isSorted()) fallback else blk: {
-        try f_copy.ensureTotalCapacity(gpa, fallback.len());
-        for (0..fallback.len()) |i| try f_copy.append(gpa, fallback.get(i));
-        try f_copy.sortByTime(gpa);
-        break :blk &f_copy;
-    };
+    var f_sv = try SortedView.init(gpa, fallback);
+    defer f_sv.deinit(gpa);
+    const f_src = f_sv.series();
 
     const gap_threshold = @divTrunc(interval_ms * 3, 2);
     try result.ensureTotalCapacity(gpa, n);
@@ -440,110 +327,4 @@ test "janitor: cross-source splice patches real bars and flags residual boundari
     try std.testing.expect(merged.isSpliced(1));
     try std.testing.expect(merged.isSpliced(2));
     try std.testing.expect(merged.isGapBoundary(3));
-}
-
-test "janitor: opt-in bridge mode determinism & OHLC invariants" {
-    const gpa = std.testing.allocator;
-    var input: CandleSeries = .empty;
-    defer input.deinit(gpa);
-
-    var prng = std.Random.Xoshiro256.init(777);
-    const r = prng.random();
-    var price: f64 = 50_000.0;
-
-    for (0..120) |i| {
-        const open = price;
-        const close = open * @exp(0.0015 * r.floatNorm(f64));
-        try input.append(gpa, .{
-            .open_time = @as(i64, @intCast(i)) * 60_000,
-            .open = open,
-            .high = @max(open, close) * 1.0003,
-            .low = @min(open, close) * 0.9997,
-            .close = close,
-            .volume = 12.5,
-        });
-        price = close;
-    }
-
-    const end_price = price * 1.01;
-    try input.append(gpa, .{
-        .open_time = 150 * 60_000,
-        .open = end_price,
-        .high = end_price * 1.001,
-        .low = end_price * 0.999,
-        .close = end_price * 1.0005,
-        .volume = 25.0,
-    });
-
-    var stats1: RepairStats = .{};
-    var rep1 = try repairSeries(gpa, &input, .{ .mode = .bridge, .interval_ms = 60_000, .seed = 42 }, &stats1);
-    defer rep1.deinit(gpa);
-
-    var stats2: RepairStats = .{};
-    var rep2 = try repairSeries(gpa, &input, .{ .mode = .bridge, .interval_ms = 60_000, .seed = 42 }, &stats2);
-    defer rep2.deinit(gpa);
-
-    try std.testing.expectEqual(@as(usize, 151), rep1.len());
-    try std.testing.expectEqual(@as(usize, 30), rep1.syntheticCount());
-
-    for (0..rep1.len()) |i| {
-        try std.testing.expectEqual(@as(u64, @bitCast(rep1.close.items[i])), @as(u64, @bitCast(rep2.close.items[i])));
-        try std.testing.expect(rep1.get(i).isValidOhlcv());
-    }
-}
-
-test "janitor: statistical bridge variance & endpoint pinning" {
-    const n_steps: usize = 50;
-    const t_total: f64 = @floatFromInt(n_steps + 1);
-    const start_p: f64 = 100.0;
-    const end_p: f64 = 105.0;
-    const sigma: f64 = 0.01;
-    const trials: usize = 2000;
-
-    var prng = std.Random.Xoshiro256.init(2026);
-    const rand = prng.random();
-
-    var path: [n_steps]f64 = undefined;
-    var step_ret_sq_sum: f64 = 0.0;
-    var step_ret_count: usize = 0;
-
-    const mid_idx: usize = n_steps / 2;
-    const mid_k: f64 = @floatFromInt(mid_idx + 1);
-    const expected_mid_log = @log(start_p) + (mid_k / t_total) * (@log(end_p) - @log(start_p));
-    var mid_log_sum: f64 = 0.0;
-    var mid_var_sum: f64 = 0.0;
-
-    const drift_per_step = (@log(end_p) - @log(start_p)) / t_total;
-
-    for (0..trials) |_| {
-        generateGeometricBridge(start_p, end_p, sigma, rand, &path);
-
-        var prev_log = @log(start_p);
-        for (path) |p| {
-            const lp = @log(p);
-            const r = (lp - prev_log) - drift_per_step;
-            step_ret_sq_sum += r * r;
-            step_ret_count += 1;
-            prev_log = lp;
-        }
-        const final_r = (@log(end_p) - prev_log) - drift_per_step;
-        step_ret_sq_sum += final_r * final_r;
-        step_ret_count += 1;
-
-        const mid_lp = @log(path[mid_idx]);
-        mid_log_sum += mid_lp;
-        const diff = mid_lp - expected_mid_log;
-        mid_var_sum += diff * diff;
-    }
-
-    const emp_step_var = step_ret_sq_sum / @as(f64, @floatFromInt(step_ret_count));
-    const theo_step_var = sigma * sigma * (1.0 - 1.0 / t_total);
-    try std.testing.expectApproxEqRel(theo_step_var, emp_step_var, 0.05);
-
-    const emp_mid_mean = mid_log_sum / @as(f64, @floatFromInt(trials));
-    try std.testing.expectApproxEqAbs(expected_mid_log, emp_mid_mean, 0.005);
-
-    const emp_mid_var = mid_var_sum / @as(f64, @floatFromInt(trials));
-    const theo_mid_var = sigma * sigma * (mid_k * (t_total - mid_k) / t_total);
-    try std.testing.expectApproxEqRel(theo_mid_var, emp_mid_var, 0.08);
 }

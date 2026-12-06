@@ -3,8 +3,6 @@ const Allocator = std.mem.Allocator;
 
 /// Bitmask provenance & discontinuity flags stored per candle in `CandleSeries.flags`.
 pub const FLAG_REAL: u8 = 0x00;
-/// Opt-in simulated bar (e.g. Geometric Brownian Bridge). Never emitted by default repair.
-pub const FLAG_SYNTHETIC: u8 = 0x01;
 /// Strictly causal flat carry-forward bar (O=H=L=C=prev_close, V=0) for short zero-trade lulls.
 pub const FLAG_CARRY_FORWARD: u8 = 0x02;
 /// First real bar immediately following an unfilled discontinuity (session close, weekend, outage).
@@ -107,10 +105,6 @@ pub const CandleSeries = struct {
         };
     }
 
-    pub fn isSynthetic(self: *const CandleSeries, idx: usize) bool {
-        return (self.flags.items[idx] & FLAG_SYNTHETIC) != 0;
-    }
-
     pub fn isCarryForward(self: *const CandleSeries, idx: usize) bool {
         return (self.flags.items[idx] & FLAG_CARRY_FORWARD) != 0;
     }
@@ -125,14 +119,6 @@ pub const CandleSeries = struct {
 
     pub fn isMissing(self: *const CandleSeries, idx: usize) bool {
         return (self.flags.items[idx] & FLAG_MISSING) != 0;
-    }
-
-    pub fn syntheticCount(self: *const CandleSeries) usize {
-        var count: usize = 0;
-        for (self.flags.items) |f| {
-            if ((f & FLAG_SYNTHETIC) != 0) count += 1;
-        }
-        return count;
     }
 
     pub fn isSorted(self: *const CandleSeries) bool {
@@ -176,7 +162,6 @@ pub const CandleSeries = struct {
         non_monotonic_count: usize = 0,
         gap_count: usize = 0,
         missing_bars: usize = 0,
-        synthetic_count: usize = 0,
         carry_forward_count: usize = 0,
         gap_boundary_count: usize = 0,
         spliced_count: usize = 0,
@@ -191,7 +176,6 @@ pub const CandleSeries = struct {
         for (0..n) |i| {
             const c = self.get(i);
             if (!c.isValidOhlcv()) report.invalid_ohlc_count += 1;
-            if ((c.flags & FLAG_SYNTHETIC) != 0) report.synthetic_count += 1;
             if ((c.flags & FLAG_CARRY_FORWARD) != 0) report.carry_forward_count += 1;
             if ((c.flags & FLAG_GAP_BOUNDARY) != 0) report.gap_boundary_count += 1;
             if ((c.flags & FLAG_SPLICED) != 0) report.spliced_count += 1;
@@ -214,19 +198,19 @@ pub const CandleSeries = struct {
 /// Civil UTC date-time representation.
 pub const CivilDateTime = struct {
     year: i32,
-    month: u8, // 1..12
-    day: u8, // 1..31
-    hour: u8, // 0..23
-    minute: u8, // 0..59
-    second: u8, // 0..59
-    ms: u16, // 0..999
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    ms: u16,
 };
 
 /// Howard Hinnant's algorithm: days since 1970-01-01 from civil date (UTC).
 pub fn daysFromCivil(year: i32, month: u8, day: u8) i64 {
     const y: i64 = @as(i64, year) - @intFromBool(month <= 2);
     const era: i64 = @divFloor(y, 400);
-    const yoe: i64 = y - era * 400; // [0, 399]
+    const yoe: i64 = y - era * 400;
     const m: i64 = month;
     const d: i64 = day;
     const doy: i64 = @divTrunc(153 * (m + (if (m > 2) @as(i64, -3) else @as(i64, 9))) + 2, 5) + d - 1;

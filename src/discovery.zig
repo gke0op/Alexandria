@@ -2,20 +2,16 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
+const USER_AGENT = @import("root.zig").USER_AGENT;
 
-pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
 pub const DUKASCOPY_META_URL = "https://freeserv.dukascopy.com/2.0/index.php?path=common%2Finstruments";
 pub const BINANCE_S3_LIST_BASE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision";
 pub const BINANCE_VISION_BASE = "https://data.binance.vision/data/spot/monthly/klines";
 
 pub const DukascopyInstrument = struct {
-    /// Canonical historical datafeed path code (e.g. "USA30IDXUSD", "EURUSD").
     code: []u8,
-    /// Human-readable title (e.g. "USA30.IDX/USD", "EUR/USD").
     title: []u8,
-    /// Description (e.g. "USA 30 Index").
     description: []u8,
-    /// Integer-to-price scale factor derived live from `pipValue / 10.0`.
     point_value: f64,
 
     pub fn deinit(self: *DukascopyInstrument, gpa: Allocator) void {
@@ -37,27 +33,22 @@ pub const DukascopyCatalog = struct {
         self.* = .empty;
     }
 
-    /// Find the best matching instrument by canonical code, normalized title, or description.
     pub fn find(self: *const DukascopyCatalog, query: []const u8) ?*const DukascopyInstrument {
         var norm_q: [64]u8 = undefined;
         const q = normalizeAlphaNum(query, &norm_q);
         if (q.len == 0) return null;
 
-        // Pass 1: exact canonical code match
         for (self.items.items) |*inst| {
             if (eqlIgnoreCase(inst.code, q)) return inst;
         }
-        // Pass 2: normalized title match (strips '/', '-', '.')
         var norm_t: [64]u8 = undefined;
         for (self.items.items) |*inst| {
             const t = normalizeAlphaNum(inst.title, &norm_t);
             if (eqlIgnoreCase(t, q)) return inst;
         }
-        // Pass 3: prefix match on code or title
         for (self.items.items) |*inst| {
             if (startsWithIgnoreCase(inst.code, q)) return inst;
         }
-        // Pass 4: substring match on code, title, or description
         for (self.items.items) |*inst| {
             if (containsIgnoreCase(inst.code, q) or
                 containsIgnoreCase(inst.title, query) or
@@ -105,8 +96,6 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Parse Dukascopy's live JSONP (`jsonp({...})`) or raw JSON instrument metadata payload
-/// into a `DukascopyCatalog` with exact `point_value = pipValue / 10.0`.
 pub fn parseDukascopyCatalogJsonp(gpa: Allocator, raw_body: []const u8) !DukascopyCatalog {
     const start = std.mem.indexOfScalar(u8, raw_body, '{') orelse return error.InvalidMetadataJson;
     const end = std.mem.lastIndexOfScalar(u8, raw_body, '}') orelse return error.InvalidMetadataJson;
@@ -182,7 +171,6 @@ pub fn parseDukascopyCatalogJsonp(gpa: Allocator, raw_body: []const u8) !Dukasco
     return catalog;
 }
 
-/// Fetch live Dukascopy instrument metadata (1,600+ instruments) over HTTPS.
 pub fn fetchDukascopyCatalog(io: Io, gpa: Allocator) !DukascopyCatalog {
     var client: http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
@@ -214,7 +202,6 @@ pub const ResolvedDukascopy = struct {
     }
 };
 
-/// Dynamically resolve a Dukascopy instrument code and exact point scale from the live catalog.
 pub fn resolveDukascopyInstrument(io: Io, gpa: Allocator, query: []const u8) !ResolvedDukascopy {
     var catalog = try fetchDukascopyCatalog(io, gpa);
     defer catalog.deinit(gpa);
@@ -226,8 +213,6 @@ pub fn resolveDukascopyInstrument(io: Io, gpa: Allocator, query: []const u8) !Re
     };
 }
 
-/// Parse S3 `ListObjectsV2` XML `<CommonPrefixes><Prefix>...</Prefix></CommonPrefixes>`
-/// to extract Binance Vision symbol names dynamically (zero hardcoded symbol lists).
 pub fn parseBinanceS3SymbolsXml(gpa: Allocator, xml: []const u8) !std.ArrayList([]u8) {
     var out: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -255,7 +240,6 @@ pub fn parseBinanceS3SymbolsXml(gpa: Allocator, xml: []const u8) !std.ArrayList(
     return out;
 }
 
-/// Discover available Binance Vision spot kline symbols matching `query_prefix` live via S3 XML.
 pub fn discoverBinanceSymbols(io: Io, gpa: Allocator, query_prefix: []const u8) !std.ArrayList([]u8) {
     var upper_buf: [64]u8 = undefined;
     const prefix = normalizeAlphaNum(query_prefix, &upper_buf);
@@ -286,7 +270,6 @@ pub fn discoverBinanceSymbols(io: Io, gpa: Allocator, query_prefix: []const u8) 
     return parseBinanceS3SymbolsXml(gpa, aw.written());
 }
 
-/// Fast `HEAD` probe to check whether Binance Vision hosts a monthly kline archive for `(symbol, year, month, interval)`.
 pub fn probeBinanceMonthly(
     io: Io,
     gpa: Allocator,

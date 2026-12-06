@@ -1,7 +1,7 @@
 {
   "version": "2.0.0",
   "name": "Alexandria",
-  "description": "Standalone Zig 0.17 financial OHLCV acquisition, zero-leakage gap handling, columnar .alx storage, and O(1) streaming indicators",
+  "description": "Standalone Zig 0.17 financial OHLCV acquisition, live catalog discovery, zero-leakage gap handling, columnar .alx storage, and O(1) streaming indicators",
   "license": "MIT",
   "format": {
     "file_type": "alx",
@@ -20,13 +20,12 @@
     "high": { "type": "f64", "description": "Highest price (NaN on FLAG_MISSING)" },
     "low": { "type": "f64", "description": "Lowest price (NaN on FLAG_MISSING)" },
     "close": { "type": "f64", "description": "Closing price (NaN on FLAG_MISSING)" },
-    "volume": { "type": "f64", "description": "Trading volume (0.0 on carry-forward/missing/synthetic)" },
+    "volume": { "type": "f64", "description": "Trading volume (0.0 on carry-forward/missing)" },
     "flags": {
       "type": "u8",
       "description": "Per-bar provenance and discontinuity bitmask",
       "bits": {
         "0x00": "FLAG_REAL",
-        "0x01": "FLAG_SYNTHETIC",
         "0x02": "FLAG_CARRY_FORWARD",
         "0x04": "FLAG_GAP_BOUNDARY",
         "0x08": "FLAG_SPLICED",

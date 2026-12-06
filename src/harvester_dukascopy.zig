@@ -4,13 +4,12 @@ const Io = std.Io;
 const http = std.http;
 const candle = @import("candle.zig");
 const discovery = @import("discovery.zig");
+const USER_AGENT = @import("root.zig").USER_AGENT;
 const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
 
 pub const DUKASCOPY_BASE_URL = "https://datafeed.dukascopy.com/datafeed";
-pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
 
-/// Raw 20-byte big-endian Dukascopy `.bi5` tick record (`>IIIff`).
 pub const Tick = struct {
     time_ms: u32,
     ask: u32,
@@ -29,8 +28,6 @@ pub const Tick = struct {
     }
 };
 
-/// O(1)-memory streaming tick-to-OHLCV candle aggregator.
-/// Emits completed candles directly into `CandleSeries` as ticks cross interval boundaries.
 pub const CandleAggregator = struct {
     interval_ms: i64,
     has_active: bool = false,
@@ -93,7 +90,6 @@ pub const CandleAggregator = struct {
     }
 };
 
-/// Stream-decode an LZMA `.bi5` byte stream directly into `CandleAggregator` (zero tick buffer).
 pub fn decodeBi5Stream(
     r: *Io.Reader,
     gpa: Allocator,
@@ -104,7 +100,6 @@ pub fn decodeBi5Stream(
 ) !void {
     // Note: `std.compress.lzma.Decompress.initOptions` takes ownership of `dec_buf`
     // and frees it inside `lzma_dec.deinit()` (`gpa.free(d.reader.buffer)`).
-    // We only free `dec_buf` in the `catch` path if `initOptions` fails before taking ownership.
     const dec_buf = try gpa.alloc(u8, 16 * 1024);
     var lzma_dec = std.compress.lzma.Decompress.initOptions(
         r,
@@ -148,7 +143,6 @@ pub const FetchStats = struct {
     point_value: f64 = 0.0,
 };
 
-/// Fetch Dukascopy `.bi5` hourly ticks using an explicit canonical `symbol` and `scale`.
 pub fn fetchRangeWithScale(
     io: Io,
     gpa: Allocator,
@@ -225,8 +219,6 @@ pub fn fetchRangeWithScale(
     return series;
 }
 
-/// Zero-hardcoding Dukascopy fetch: discovers canonical instrument code and `point_value`
-/// dynamically from Dukascopy's live 1,400+ instrument catalog before streaming `.bi5` ticks.
 pub fn fetchRange(
     io: Io,
     gpa: Allocator,

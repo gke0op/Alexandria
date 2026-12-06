@@ -10,7 +10,6 @@ const indicators = alex.indicators;
 const discovery = alex.discovery;
 const binance = alex.harvester_binance;
 const dukascopy = alex.harvester_dukascopy;
-const tradfi = alex.harvester_tradfi;
 
 const USAGE =
     \\alexandria — Pure Zig 0.17 financial OHLCV engine
@@ -20,8 +19,7 @@ const USAGE =
     \\  alexandria fetch auto <SYMBOL> --from YYYY-MM-DD --to YYYY-MM-DD [--interval 1m] [--out ./data] [--uncompressed]
     \\  alexandria fetch binance <SYMBOL> --month YYYY-MM [--interval 1m] [--out ./data] [--uncompressed]
     \\  alexandria fetch dukascopy <SYMBOL> --from YYYY-MM-DD --to YYYY-MM-DD [--interval 1m] [--point-value F] [--out ./data] [--uncompressed]
-    \\  alexandria fetch tradfi <SYMBOL> --year YYYY [--month MM] [--out ./data] [--uncompressed]
-    \\  alexandria repair <INPUT.alx> [--mode mask|carry|bridge] [--interval 60000] [--max-gap-bars 5] [--nan-grid] [--seed 42] --out <OUT.alx> [--uncompressed]
+    \\  alexandria repair <INPUT.alx> [--mode mask|carry] [--interval 60000] [--max-gap-bars 5] [--nan-grid] --out <OUT.alx> [--uncompressed]
     \\  alexandria splice <PRIMARY.alx> --fallback <SECONDARY.alx> [--interval 60000] --out <OUT.alx> [--uncompressed]
     \\  alexandria indicators <INPUT.alx> --add <SPEC> [--on-gap reset|ignore] --out <OUT.csv|OUT.alx>
     \\  alexandria inspect <INPUT.alx>
@@ -31,7 +29,6 @@ const USAGE =
     \\Gap policies (`repair --mode`):
     \\  mask   (default) Zero fabrication; tags post-gap bars with FLAG_GAP_BOUNDARY (optional --nan-grid)
     \\  carry  Causal flat carry-forward for short lulls <= --max-gap-bars; longer gaps marked FLAG_GAP_BOUNDARY
-    \\  bridge Opt-in simulation only: seeded Geometric Brownian Bridge (contains look-ahead; not for causal backtests)
     \\
     \\Indicator spec examples:
     \\  --add rsi:14,ema:20,sma:50,macd:12:26:9,bbands:20:2
@@ -79,6 +76,24 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+fn writeSeriesOutput(
+    io: Io,
+    gpa: Allocator,
+    out_dir: []const u8,
+    symbol: []const u8,
+    year: i32,
+    month: u8,
+    interval_ms: i64,
+    series: *const candle.CandleSeries,
+    compression: store.Compression,
+) ![]u8 {
+    if (std.mem.endsWith(u8, out_dir, ".alx")) {
+        try store.writeAlx(io, gpa, out_dir, symbol, interval_ms, series, &.{}, compression);
+        return gpa.dupe(u8, out_dir);
+    }
+    return store.writeHivePartition(io, gpa, out_dir, symbol, year, month, interval_ms, series, compression);
+}
+
 fn cmdDiscover(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
     if (args.len < 1) {
         try out.writeAll("Usage: alexandria discover <QUERY> [--limit 20]\n");
@@ -97,7 +112,6 @@ fn cmdDiscover(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const 
 
     try out.print("Discovering live catalogs for \"{s}\"...\n", .{query});
 
-    // 1. Binance Vision S3 live prefix discovery
     if (discovery.discoverBinanceSymbols(io, gpa, query)) |syms_val| {
         var syms = syms_val;
         defer {
@@ -113,7 +127,6 @@ fn cmdDiscover(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const 
         try out.writeAll("\n[Binance Vision S3] unavailable\n");
     }
 
-    // 2. Dukascopy live 1,400+ instrument catalog
     if (discovery.fetchDukascopyCatalog(io, gpa)) |cat_val| {
         var cat = cat_val;
         defer cat.deinit(gpa);
@@ -145,40 +158,49 @@ fn cmdDiscover(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const 
 
 fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
     if (args.len < 2) {
-        try out.writeAll("Usage: alexandria fetch <auto|binance|dukascopy|tradfi> <SYMBOL> [options]\n");
+        try out.writeAll("Usage: alexandria fetch <auto|binance|dukascopy> <SYMBOL> [options]\n");
         std.process.exit(1);
     }
     const source = args[0];
     const symbol = args[1];
     const flags = args[2..];
 
+    var from_str: ?[]const u8 = null;
+    var to_str: ?[]const u8 = null;
+    var month_str: ?[]const u8 = null;
+    var interval_str: []const u8 = "1m";
     var out_dir: []const u8 = "./data";
+    var pv_override: ?f64 = null;
     var compression: store.Compression = .deflate;
 
-    if (std.mem.eql(u8, source, "auto")) {
-        var from_str: ?[]const u8 = null;
-        var to_str: ?[]const u8 = null;
-        var interval_str: []const u8 = "1m";
-
-        var i: usize = 0;
-        while (i < flags.len) : (i += 1) {
-            if (std.mem.eql(u8, flags[i], "--from") and i + 1 < flags.len) {
-                i += 1;
-                from_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--to") and i + 1 < flags.len) {
-                i += 1;
-                to_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--interval") and i + 1 < flags.len) {
-                i += 1;
-                interval_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
-                i += 1;
-                out_dir = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
-                compression = .none;
-            }
+    var i: usize = 0;
+    while (i < flags.len) : (i += 1) {
+        if (std.mem.eql(u8, flags[i], "--from") and i + 1 < flags.len) {
+            i += 1;
+            from_str = flags[i];
+        } else if (std.mem.eql(u8, flags[i], "--to") and i + 1 < flags.len) {
+            i += 1;
+            to_str = flags[i];
+        } else if (std.mem.eql(u8, flags[i], "--month") and i + 1 < flags.len) {
+            i += 1;
+            month_str = flags[i];
+        } else if (std.mem.eql(u8, flags[i], "--interval") and i + 1 < flags.len) {
+            i += 1;
+            interval_str = flags[i];
+        } else if (std.mem.eql(u8, flags[i], "--point-value") and i + 1 < flags.len) {
+            i += 1;
+            pv_override = try std.fmt.parseFloat(f64, flags[i]);
+        } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
+            i += 1;
+            out_dir = flags[i];
+        } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
+            compression = .none;
         }
+    }
 
+    const interval_ms = try candle.parseIntervalMs(interval_str);
+
+    if (std.mem.eql(u8, source, "auto")) {
         const fs = from_str orelse {
             try out.writeAll("Missing required --from YYYY-MM-DD\n");
             std.process.exit(1);
@@ -186,36 +208,42 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
         const ts = to_str orelse fs;
         const from_d = try candle.parseYyyyMmDd(fs);
         const to_d = try candle.parseYyyyMmDd(ts);
-        const interval_ms = try candle.parseIntervalMs(interval_str);
         const start_ms = candle.dateToEpochMs(from_d.year, from_d.month, from_d.day, 0, 0, 0, 0);
         const end_ms = candle.dateToEpochMs(to_d.year, to_d.month, to_d.day, 23, 59, 59, 999);
+        if (end_ms < start_ms) return error.InvalidDateRange;
 
         const t0 = Io.Clock.now(.awake, io);
 
-        // 1. Live probe Binance Vision S3 first (zero hardcoded symbol list)
+        // 1. Live probe Binance Vision S3 and iterate across every month in [from_d, to_d]
         if (discovery.probeBinanceMonthly(io, gpa, symbol, from_d.year, from_d.month, interval_str)) {
-            var raw_series = try binance.fetchMonthlyKlines(io, gpa, symbol, from_d.year, from_d.month, interval_str);
-            defer raw_series.deinit(gpa);
+            var combined: candle.CandleSeries = .empty;
+            defer combined.deinit(gpa);
 
-            var filtered: candle.CandleSeries = .empty;
-            defer filtered.deinit(gpa);
-            for (0..raw_series.len()) |idx| {
-                const c = raw_series.get(idx);
-                if (c.open_time >= start_ms and c.open_time <= end_ms) {
-                    try filtered.append(gpa, c);
+            var cur_y = from_d.year;
+            var cur_m = from_d.month;
+            while (cur_y < to_d.year or (cur_y == to_d.year and cur_m <= to_d.month)) {
+                var monthly = try binance.fetchMonthlyKlines(io, gpa, symbol, cur_y, cur_m, interval_str);
+                defer monthly.deinit(gpa);
+                for (0..monthly.len()) |idx| {
+                    const c = monthly.get(idx);
+                    if (c.open_time >= start_ms and c.open_time <= end_ms) {
+                        try combined.append(gpa, c);
+                    }
+                }
+                if (cur_m == 12) {
+                    cur_m = 1;
+                    cur_y += 1;
+                } else {
+                    cur_m += 1;
                 }
             }
 
-            var masked = try janitor.repairSeries(gpa, &filtered, .{ .mode = .mask, .interval_ms = interval_ms }, null);
+            var masked = try janitor.repairSeries(gpa, &combined, .{ .mode = .mask, .interval_ms = interval_ms }, null);
             defer masked.deinit(gpa);
 
             const t1 = Io.Clock.now(.awake, io);
             const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
-
-            const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
-                try store.writeAlx(io, gpa, out_dir, symbol, interval_ms, &masked, &.{}, compression);
-                break :blk try gpa.dupe(u8, out_dir);
-            } else try store.writeHivePartition(io, gpa, out_dir, symbol, from_d.year, from_d.month, interval_ms, &masked, compression);
+            const out_path = try writeSeriesOutput(io, gpa, out_dir, symbol, from_d.year, from_d.month, interval_ms, &masked, compression);
             defer gpa.free(out_path);
 
             try out.print(
@@ -225,11 +253,11 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
             return;
         }
 
-        // 2. Live resolve against Dukascopy's 1,400+ instrument catalog
+        // 2. Live resolve against Dukascopy's 1,600+ instrument catalog
         var resolved_code: []u8 = &.{};
         defer if (resolved_code.len > 0) gpa.free(resolved_code);
         var fstats: dukascopy.FetchStats = .{};
-        var raw_series = try dukascopy.fetchRange(io, gpa, symbol, from_d, to_d, interval_ms, null, &resolved_code, &fstats);
+        var raw_series = try dukascopy.fetchRange(io, gpa, symbol, from_d, to_d, interval_ms, pv_override, &resolved_code, &fstats);
         defer raw_series.deinit(gpa);
 
         var masked = try janitor.repairSeries(gpa, &raw_series, .{ .mode = .mask, .interval_ms = interval_ms }, null);
@@ -237,11 +265,7 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
 
         const t1 = Io.Clock.now(.awake, io);
         const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
-
-        const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
-            try store.writeAlx(io, gpa, out_dir, resolved_code, interval_ms, &masked, &.{}, compression);
-            break :blk try gpa.dupe(u8, out_dir);
-        } else try store.writeHivePartition(io, gpa, out_dir, resolved_code, from_d.year, from_d.month, interval_ms, &masked, compression);
+        const out_path = try writeSeriesOutput(io, gpa, out_dir, resolved_code, from_d.year, from_d.month, interval_ms, &masked, compression);
         defer gpa.free(out_path);
 
         try out.print(
@@ -249,31 +273,11 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
             .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, masked.len(), elapsed_ms, out_path },
         );
     } else if (std.mem.eql(u8, source, "binance")) {
-        var month_str: ?[]const u8 = null;
-        var interval_str: []const u8 = "1m";
-
-        var i: usize = 0;
-        while (i < flags.len) : (i += 1) {
-            if (std.mem.eql(u8, flags[i], "--month") and i + 1 < flags.len) {
-                i += 1;
-                month_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--interval") and i + 1 < flags.len) {
-                i += 1;
-                interval_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
-                i += 1;
-                out_dir = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
-                compression = .none;
-            }
-        }
-
         const ms = month_str orelse {
             try out.writeAll("Missing required --month YYYY-MM\n");
             std.process.exit(1);
         };
         const ym = try candle.parseYyyyMm(ms);
-        const interval_ms = try candle.parseIntervalMs(interval_str);
 
         const t0 = Io.Clock.now(.awake, io);
         var series = try binance.fetchMonthlyKlines(io, gpa, symbol, ym.year, ym.month, interval_str);
@@ -281,10 +285,7 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
         const t1 = Io.Clock.now(.awake, io);
         const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
 
-        const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
-            try store.writeAlx(io, gpa, out_dir, symbol, interval_ms, &series, &.{}, compression);
-            break :blk try gpa.dupe(u8, out_dir);
-        } else try store.writeHivePartition(io, gpa, out_dir, symbol, ym.year, ym.month, interval_ms, &series, compression);
+        const out_path = try writeSeriesOutput(io, gpa, out_dir, symbol, ym.year, ym.month, interval_ms, &series, compression);
         defer gpa.free(out_path);
 
         const rep = series.inspect(interval_ms);
@@ -293,33 +294,6 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
             .{ symbol, ym.year, ym.month, interval_str, series.len(), elapsed_ms, rep.gap_count, rep.invalid_ohlc_count, out_path },
         );
     } else if (std.mem.eql(u8, source, "dukascopy")) {
-        var from_str: ?[]const u8 = null;
-        var to_str: ?[]const u8 = null;
-        var interval_str: []const u8 = "1m";
-        var pv_override: ?f64 = null;
-
-        var i: usize = 0;
-        while (i < flags.len) : (i += 1) {
-            if (std.mem.eql(u8, flags[i], "--from") and i + 1 < flags.len) {
-                i += 1;
-                from_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--to") and i + 1 < flags.len) {
-                i += 1;
-                to_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--interval") and i + 1 < flags.len) {
-                i += 1;
-                interval_str = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--point-value") and i + 1 < flags.len) {
-                i += 1;
-                pv_override = try std.fmt.parseFloat(f64, flags[i]);
-            } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
-                i += 1;
-                out_dir = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
-                compression = .none;
-            }
-        }
-
         const fs = from_str orelse {
             try out.writeAll("Missing required --from YYYY-MM-DD\n");
             std.process.exit(1);
@@ -327,7 +301,6 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
         const ts = to_str orelse fs;
         const from_d = try candle.parseYyyyMmDd(fs);
         const to_d = try candle.parseYyyyMmDd(ts);
-        const interval_ms = try candle.parseIntervalMs(interval_str);
 
         const t0 = Io.Clock.now(.awake, io);
         var resolved_code: []u8 = &.{};
@@ -338,10 +311,7 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
         const t1 = Io.Clock.now(.awake, io);
         const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
 
-        const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
-            try store.writeAlx(io, gpa, out_dir, resolved_code, interval_ms, &series, &.{}, compression);
-            break :blk try gpa.dupe(u8, out_dir);
-        } else try store.writeHivePartition(io, gpa, out_dir, resolved_code, from_d.year, from_d.month, interval_ms, &series, compression);
+        const out_path = try writeSeriesOutput(io, gpa, out_dir, resolved_code, from_d.year, from_d.month, interval_ms, &series, compression);
         defer gpa.free(out_path);
 
         const rep = series.inspect(interval_ms);
@@ -349,59 +319,15 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
             "Fetched Dukascopy {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ({d}h ok, {d}h empty) in {d:.1} ms | invalid_ohlc={d} -> {s}\n",
             .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, series.len(), fstats.hours_fetched, fstats.hours_empty, elapsed_ms, rep.invalid_ohlc_count, out_path },
         );
-    } else if (std.mem.eql(u8, source, "tradfi")) {
-        var year_val: ?i32 = null;
-        var month_val: ?u8 = null;
-
-        var i: usize = 0;
-        while (i < flags.len) : (i += 1) {
-            if (std.mem.eql(u8, flags[i], "--year") and i + 1 < flags.len) {
-                i += 1;
-                year_val = try std.fmt.parseInt(i32, flags[i], 10);
-            } else if (std.mem.eql(u8, flags[i], "--month") and i + 1 < flags.len) {
-                i += 1;
-                month_val = try std.fmt.parseInt(u8, flags[i], 10);
-            } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
-                i += 1;
-                out_dir = flags[i];
-            } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
-                compression = .none;
-            }
-        }
-
-        const yr = year_val orelse {
-            try out.writeAll("Missing required --year YYYY\n");
-            std.process.exit(1);
-        };
-
-        var sym_buf: [32]u8 = undefined;
-        const pair = tradfi.normalizePair(symbol, &sym_buf);
-
-        const t0 = Io.Clock.now(.awake, io);
-        var series = try tradfi.fetchTradFi(io, gpa, pair, yr, month_val);
-        defer series.deinit(gpa);
-        const t1 = Io.Clock.now(.awake, io);
-        const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
-
-        const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
-            try store.writeAlx(io, gpa, out_dir, pair, 60_000, &series, &.{}, compression);
-            break :blk try gpa.dupe(u8, out_dir);
-        } else try store.writeHivePartition(io, gpa, out_dir, pair, yr, month_val orelse 0, 60_000, &series, compression);
-        defer gpa.free(out_path);
-
-        try out.print(
-            "Fetched TradFi {s} {d}: {d} candles in {d:.1} ms -> {s}\n",
-            .{ pair, yr, series.len(), elapsed_ms, out_path },
-        );
     } else {
-        try out.print("Unknown fetch source: {s}\n", .{source});
+        try out.print("Unknown fetch source: {s} (expected auto|binance|dukascopy)\n", .{source});
         std.process.exit(1);
     }
 }
 
 fn cmdRepair(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
     if (args.len < 1) {
-        try out.writeAll("Usage: alexandria repair <INPUT.alx> [--mode mask|carry|bridge] [--interval 60000] [--max-gap-bars 5] [--nan-grid] [--seed 42] --out <OUT.alx>\n");
+        try out.writeAll("Usage: alexandria repair <INPUT.alx> [--mode mask|carry] [--interval 60000] [--max-gap-bars 5] [--nan-grid] --out <OUT.alx>\n");
         std.process.exit(1);
     }
     const input_path = args[0];
@@ -417,10 +343,8 @@ fn cmdRepair(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8
                 opts.mode = .mask;
             } else if (std.mem.eql(u8, args[i], "carry")) {
                 opts.mode = .carry;
-            } else if (std.mem.eql(u8, args[i], "bridge")) {
-                opts.mode = .bridge;
             } else {
-                try out.print("Unknown --mode: {s} (expected mask|carry|bridge)\n", .{args[i]});
+                try out.print("Unknown --mode: {s} (expected mask|carry)\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--interval") and i + 1 < args.len) {
@@ -431,12 +355,6 @@ fn cmdRepair(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8
             opts.max_gap_bars = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--nan-grid")) {
             opts.emit_nan_grid = true;
-        } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
-            i += 1;
-            opts.seed = try std.fmt.parseInt(u64, args[i], 10);
-        } else if (std.mem.eql(u8, args[i], "--lookback") and i + 1 < args.len) {
-            i += 1;
-            opts.lookback = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
             i += 1;
             out_path = args[i];
@@ -696,13 +614,12 @@ fn cmdInspect(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u
 
     try out.print("File:        {s}\n", .{path});
     try out.print("Symbol:      {s}\n", .{ds.header.symbolSlice()});
-    try out.print("Rows:        {d} (carry={d}, spliced={d}, boundaries={d}, missing_nan={d}, synthetic={d})\n", .{
+    try out.print("Rows:        {d} (carry={d}, spliced={d}, boundaries={d}, missing_nan={d})\n", .{
         n,
         rep.carry_forward_count,
         rep.spliced_count,
         rep.gap_boundary_count,
         rep.missing_sentinel_count,
-        rep.synthetic_count,
     });
     try out.print("Interval:    {d} ms\n", .{ds.header.interval_ms});
     try out.print("Extra cols:  {d}\n", .{ds.extra_cols.len});

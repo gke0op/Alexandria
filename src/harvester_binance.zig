@@ -3,11 +3,11 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
 const candle = @import("candle.zig");
+const USER_AGENT = @import("root.zig").USER_AGENT;
 const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
 
 pub const BINANCE_VISION_BASE = "https://data.binance.vision/data/spot/monthly/klines";
-pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
 
 const EOCD_SIG = [_]u8{ 0x50, 0x4b, 0x05, 0x06 };
 const CD_SIG = [_]u8{ 0x50, 0x4b, 0x01, 0x02 };
@@ -19,14 +19,9 @@ pub const ZipEntryLocation = struct {
     compression_method: u16,
 };
 
-/// Parse a single Binance kline CSV line (no header):
-/// `open_time,open,high,low,close,volume,close_time,...`
-/// Normalizes microsecond timestamps (2025+ Binance spot klines) down to milliseconds.
 pub fn parseBinanceCsvLine(line_raw: []const u8) !?Candle {
     const line = std.mem.trim(u8, line_raw, " \t\r\n");
-    if (line.len == 0) return null;
-
-    if (!std.ascii.isDigit(line[0])) return null;
+    if (line.len == 0 or !std.ascii.isDigit(line[0])) return null;
 
     var it = std.mem.splitScalar(u8, line, ',');
     const ts_str = it.next() orelse return error.MalformedCsvLine;
@@ -52,8 +47,6 @@ pub fn parseBinanceCsvLine(line_raw: []const u8) !?Candle {
     };
 }
 
-/// Stream-parse Binance CSV lines from any `Io.Reader` directly into `CandleSeries`
-/// using a fixed stack line buffer (zero intermediate full-CSV allocation).
 pub fn streamParseBinanceCsv(r: *Io.Reader, gpa: Allocator, out: *CandleSeries) !void {
     while (true) {
         const maybe_line = r.takeDelimiter('\n') catch |err| switch (err) {
@@ -111,8 +104,6 @@ fn fetchContentLength(client: *http.Client, url: []const u8) !u64 {
     return resp.head.content_length orelse error.MissingContentLength;
 }
 
-/// Tap 1 (Reconnaissance): Locate `target_filename` inside a remote ZIP using
-/// HTTP Range requests (HEAD -> 65 KiB tail EOCD -> Central Directory -> Local Header).
 pub fn snipeZipEntryLocation(
     client: *http.Client,
     gpa: Allocator,
@@ -166,10 +157,8 @@ pub fn snipeZipEntryLocation(
 
             const lfh_name_len = std.mem.readInt(u16, lfh[26..28], .little);
             const lfh_extra_len = std.mem.readInt(u16, lfh[28..30], .little);
-            const data_offset = lfh_offset + 30 + lfh_name_len + lfh_extra_len;
-
             return .{
-                .data_offset = data_offset,
+                .data_offset = lfh_offset + 30 + lfh_name_len + lfh_extra_len,
                 .compressed_size = comp_size,
                 .compression_method = comp_method,
             };
@@ -181,9 +170,6 @@ pub fn snipeZipEntryLocation(
     return error.TargetFileNotFoundInZip;
 }
 
-/// Tap 2 (Streaming Extraction): Stream ONLY the target compressed bytes via HTTP Range,
-/// inflate directly through a 64 KiB `std.compress.flate.Decompress` window, and parse
-/// CSV rows straight into `CandleSeries` without buffering the CSV in memory.
 pub fn fetchMonthlyKlines(
     io: Io,
     gpa: Allocator,
@@ -247,9 +233,7 @@ pub fn fetchMonthlyKlines(
     try series.ensureTotalCapacity(gpa, 45_000);
 
     switch (loc.compression_method) {
-        0 => {
-            try streamParseBinanceCsv(body_reader, gpa, &series);
-        },
+        0 => try streamParseBinanceCsv(body_reader, gpa, &series),
         8 => {
             const win = try gpa.alloc(u8, std.compress.flate.max_window_len);
             defer gpa.free(win);
