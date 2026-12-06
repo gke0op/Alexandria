@@ -1,0 +1,620 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const alex = @import("alexandria");
+
+const candle = alex.candle;
+const store = alex.store;
+const janitor = alex.janitor;
+const indicators = alex.indicators;
+const binance = alex.harvester_binance;
+const dukascopy = alex.harvester_dukascopy;
+const tradfi = alex.harvester_tradfi;
+
+const USAGE =
+    \\alexandria — Pure Zig 0.17 financial OHLCV engine
+    \\
+    \\Usage:
+    \\  alexandria fetch binance <SYMBOL> --month YYYY-MM [--interval 1m] [--out ./data] [--uncompressed]
+    \\  alexandria fetch dukascopy <SYMBOL> --from YYYY-MM-DD --to YYYY-MM-DD [--interval 1m] [--out ./data] [--uncompressed]
+    \\  alexandria fetch tradfi <SYMBOL> --year YYYY [--month MM] [--out ./data] [--uncompressed]
+    \\  alexandria repair <INPUT.alx> [--interval 60000] [--seed 42] [--lookback 100] --out <CLEAN.alx> [--uncompressed]
+    \\  alexandria indicators <INPUT.alx> --add <SPEC> --out <OUT.csv|OUT.alx>
+    \\  alexandria inspect <INPUT.alx>
+    \\  alexandria export <INPUT.alx> --format csv|jsonl [--out <FILE>]
+    \\  alexandria bench [--rows 1000000]
+    \\
+    \\Indicator spec examples:
+    \\  --add rsi:14,ema:20,sma:50,macd:12:26:9,bbands:20:2
+    \\
+;
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    var stdout_buf: [16 * 1024]u8 = undefined;
+    var stdout_w = Io.File.stdout().writer(io, &stdout_buf);
+    const out = &stdout_w.interface;
+    defer out.flush() catch {};
+
+    if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
+        try out.writeAll(USAGE);
+        return;
+    }
+
+    const cmd = args[1];
+    const sub_args = args[2..];
+
+    if (std.mem.eql(u8, cmd, "fetch")) {
+        try cmdFetch(io, gpa, out, sub_args);
+    } else if (std.mem.eql(u8, cmd, "repair")) {
+        try cmdRepair(io, gpa, out, sub_args);
+    } else if (std.mem.eql(u8, cmd, "indicators")) {
+        try cmdIndicators(io, gpa, out, sub_args);
+    } else if (std.mem.eql(u8, cmd, "inspect")) {
+        try cmdInspect(io, gpa, out, sub_args);
+    } else if (std.mem.eql(u8, cmd, "export")) {
+        try cmdExport(io, gpa, out, sub_args);
+    } else if (std.mem.eql(u8, cmd, "bench")) {
+        try cmdBench(io, gpa, out, sub_args);
+    } else {
+        try out.print("Unknown command: {s}\n\n{s}", .{ cmd, USAGE });
+        std.process.exit(1);
+    }
+}
+
+fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
+    if (args.len < 2) {
+        try out.writeAll("Usage: alexandria fetch <binance|dukascopy|tradfi> <SYMBOL> [options]\n");
+        std.process.exit(1);
+    }
+    const source = args[0];
+    const symbol = args[1];
+    const flags = args[2..];
+
+    var out_dir: []const u8 = "./data";
+    var compression: store.Compression = .deflate;
+
+    if (std.mem.eql(u8, source, "binance")) {
+        var month_str: ?[]const u8 = null;
+        var interval_str: []const u8 = "1m";
+
+        var i: usize = 0;
+        while (i < flags.len) : (i += 1) {
+            if (std.mem.eql(u8, flags[i], "--month") and i + 1 < flags.len) {
+                i += 1;
+                month_str = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--interval") and i + 1 < flags.len) {
+                i += 1;
+                interval_str = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
+                i += 1;
+                out_dir = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
+                compression = .none;
+            }
+        }
+
+        const ms = month_str orelse {
+            try out.writeAll("Missing required --month YYYY-MM\n");
+            std.process.exit(1);
+        };
+        const ym = try candle.parseYyyyMm(ms);
+        const interval_ms = try candle.parseIntervalMs(interval_str);
+
+        const t0 = Io.Clock.now(.awake, io);
+        var series = try binance.fetchMonthlyKlines(io, gpa, symbol, ym.year, ym.month, interval_str);
+        defer series.deinit(gpa);
+        const t1 = Io.Clock.now(.awake, io);
+        const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+        const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
+            try store.writeAlx(io, gpa, out_dir, symbol, interval_ms, &series, &.{}, compression);
+            break :blk try gpa.dupe(u8, out_dir);
+        } else try store.writeHivePartition(io, gpa, out_dir, symbol, ym.year, ym.month, interval_ms, &series, compression);
+        defer gpa.free(out_path);
+
+        const rep = series.inspect(interval_ms);
+        try out.print(
+            "Fetched Binance {s} {d}-{d:0>2} ({s}): {d} candles in {d:.1} ms | gaps={d} invalid_ohlc={d} -> {s}\n",
+            .{ symbol, ym.year, ym.month, interval_str, series.len(), elapsed_ms, rep.gap_count, rep.invalid_ohlc_count, out_path },
+        );
+    } else if (std.mem.eql(u8, source, "dukascopy")) {
+        var from_str: ?[]const u8 = null;
+        var to_str: ?[]const u8 = null;
+        var interval_str: []const u8 = "1m";
+
+        var i: usize = 0;
+        while (i < flags.len) : (i += 1) {
+            if (std.mem.eql(u8, flags[i], "--from") and i + 1 < flags.len) {
+                i += 1;
+                from_str = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--to") and i + 1 < flags.len) {
+                i += 1;
+                to_str = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--interval") and i + 1 < flags.len) {
+                i += 1;
+                interval_str = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
+                i += 1;
+                out_dir = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
+                compression = .none;
+            }
+        }
+
+        const fs = from_str orelse {
+            try out.writeAll("Missing required --from YYYY-MM-DD\n");
+            std.process.exit(1);
+        };
+        const ts = to_str orelse fs;
+        const from_d = try candle.parseYyyyMmDd(fs);
+        const to_d = try candle.parseYyyyMmDd(ts);
+        const interval_ms = try candle.parseIntervalMs(interval_str);
+
+        var sym_buf: [32]u8 = undefined;
+        const canon_sym = dukascopy.resolveSymbol(symbol, &sym_buf);
+
+        const t0 = Io.Clock.now(.awake, io);
+        var fstats: dukascopy.FetchStats = .{};
+        var series = try dukascopy.fetchRange(io, gpa, canon_sym, from_d, to_d, interval_ms, &fstats);
+        defer series.deinit(gpa);
+        const t1 = Io.Clock.now(.awake, io);
+        const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+        const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
+            try store.writeAlx(io, gpa, out_dir, canon_sym, interval_ms, &series, &.{}, compression);
+            break :blk try gpa.dupe(u8, out_dir);
+        } else try store.writeHivePartition(io, gpa, out_dir, canon_sym, from_d.year, from_d.month, interval_ms, &series, compression);
+        defer gpa.free(out_path);
+
+        const rep = series.inspect(interval_ms);
+        try out.print(
+            "Fetched Dukascopy {s} {s}..{s} ({s}): {d} ticks -> {d} candles ({d}h ok, {d}h empty) in {d:.1} ms | invalid_ohlc={d} -> {s}\n",
+            .{ canon_sym, fs, ts, interval_str, fstats.ticks_processed, series.len(), fstats.hours_fetched, fstats.hours_empty, elapsed_ms, rep.invalid_ohlc_count, out_path },
+        );
+    } else if (std.mem.eql(u8, source, "tradfi")) {
+        var year_val: ?i32 = null;
+        var month_val: ?u8 = null;
+
+        var i: usize = 0;
+        while (i < flags.len) : (i += 1) {
+            if (std.mem.eql(u8, flags[i], "--year") and i + 1 < flags.len) {
+                i += 1;
+                year_val = try std.fmt.parseInt(i32, flags[i], 10);
+            } else if (std.mem.eql(u8, flags[i], "--month") and i + 1 < flags.len) {
+                i += 1;
+                month_val = try std.fmt.parseInt(u8, flags[i], 10);
+            } else if (std.mem.eql(u8, flags[i], "--out") and i + 1 < flags.len) {
+                i += 1;
+                out_dir = flags[i];
+            } else if (std.mem.eql(u8, flags[i], "--uncompressed")) {
+                compression = .none;
+            }
+        }
+
+        const yr = year_val orelse {
+            try out.writeAll("Missing required --year YYYY\n");
+            std.process.exit(1);
+        };
+
+        var sym_buf: [32]u8 = undefined;
+        const pair = tradfi.resolveSymbol(symbol, &sym_buf);
+
+        const t0 = Io.Clock.now(.awake, io);
+        var series = try tradfi.fetchTradFi(io, gpa, pair, yr, month_val);
+        defer series.deinit(gpa);
+        const t1 = Io.Clock.now(.awake, io);
+        const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+        const out_path = if (std.mem.endsWith(u8, out_dir, ".alx")) blk: {
+            try store.writeAlx(io, gpa, out_dir, pair, 60_000, &series, &.{}, compression);
+            break :blk try gpa.dupe(u8, out_dir);
+        } else try store.writeHivePartition(io, gpa, out_dir, pair, yr, month_val orelse 0, 60_000, &series, compression);
+        defer gpa.free(out_path);
+
+        try out.print(
+            "Fetched TradFi {s} {d}: {d} candles in {d:.1} ms -> {s}\n",
+            .{ pair, yr, series.len(), elapsed_ms, out_path },
+        );
+    } else {
+        try out.print("Unknown fetch source: {s}\n", .{source});
+        std.process.exit(1);
+    }
+}
+
+fn cmdRepair(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
+    if (args.len < 1) {
+        try out.writeAll("Usage: alexandria repair <INPUT.alx> [--interval 60000] [--seed 42] --out <CLEAN.alx>\n");
+        std.process.exit(1);
+    }
+    const input_path = args[0];
+    var interval_ms: i64 = 60_000;
+    var seed: u64 = 42;
+    var lookback: usize = 100;
+    var out_path: ?[]const u8 = null;
+    var compression: store.Compression = .deflate;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--interval") and i + 1 < args.len) {
+            i += 1;
+            interval_ms = try candle.parseIntervalMs(args[i]);
+        } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
+            i += 1;
+            seed = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--lookback") and i + 1 < args.len) {
+            i += 1;
+            lookback = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+            i += 1;
+            out_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--uncompressed")) {
+            compression = .none;
+        }
+    }
+
+    const dst = out_path orelse {
+        try out.writeAll("Missing required --out <CLEAN.alx>\n");
+        std.process.exit(1);
+    };
+
+    var ds = try store.readAlx(io, gpa, input_path);
+    defer ds.deinit(gpa);
+
+    var stats: janitor.RepairStats = .{};
+    const t0 = Io.Clock.now(.awake, io);
+    var repaired = try janitor.repairSeries(gpa, &ds.series, .{
+        .interval_ms = interval_ms,
+        .lookback = lookback,
+        .seed = seed,
+    }, &stats);
+    defer repaired.deinit(gpa);
+    const t1 = Io.Clock.now(.awake, io);
+    const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+    try store.writeAlx(io, gpa, dst, ds.header.symbolSlice(), interval_ms, &repaired, &.{}, compression);
+
+    try out.print(
+        "Repaired {s}: {d} -> {d} candles ({d} gaps, {d} synthetic bars, seed={d}) in {d:.2} ms -> {s}\n",
+        .{ input_path, ds.series.len(), repaired.len(), stats.gaps_repaired, stats.candles_inserted, seed, elapsed_ms, dst },
+    );
+}
+
+fn cmdIndicators(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
+    if (args.len < 1) {
+        try out.writeAll("Usage: alexandria indicators <INPUT.alx> --add <SPEC> --out <OUT.csv|OUT.alx>\n");
+        std.process.exit(1);
+    }
+    const input_path = args[0];
+    var add_spec: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--add") and i + 1 < args.len) {
+            i += 1;
+            add_spec = args[i];
+        } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+            i += 1;
+            out_path = args[i];
+        }
+    }
+
+    const spec_str = add_spec orelse {
+        try out.writeAll("Missing required --add <SPEC>\n");
+        std.process.exit(1);
+    };
+    const dst = out_path orelse {
+        try out.writeAll("Missing required --out <OUT.csv|OUT.alx>\n");
+        std.process.exit(1);
+    };
+
+    const specs = try indicators.parseSpecList(gpa, spec_str);
+    defer gpa.free(specs);
+
+    var ds = try store.readAlx(io, gpa, input_path);
+    defer ds.deinit(gpa);
+
+    const n = ds.series.len();
+    const closes = ds.series.close.items;
+
+    const ComputedCol = struct {
+        name: []u8,
+        values: []f64,
+    };
+    var computed: std.ArrayList(ComputedCol) = .empty;
+    defer {
+        for (computed.items) |c| {
+            gpa.free(c.name);
+            gpa.free(c.values);
+        }
+        computed.deinit(gpa);
+    }
+
+    const t0 = Io.Clock.now(.awake, io);
+    for (specs) |sp| {
+        switch (sp) {
+            .sma => |p| {
+                const vals = try gpa.alloc(f64, n);
+                errdefer gpa.free(vals);
+                try indicators.Sma.computeSlice(gpa, closes, p, vals);
+                const name = try std.fmt.allocPrint(gpa, "sma_{d}", .{p});
+                try computed.append(gpa, .{ .name = name, .values = vals });
+            },
+            .ema => |p| {
+                const vals = try gpa.alloc(f64, n);
+                errdefer gpa.free(vals);
+                try indicators.Ema.computeSlice(closes, p, vals);
+                const name = try std.fmt.allocPrint(gpa, "ema_{d}", .{p});
+                try computed.append(gpa, .{ .name = name, .values = vals });
+            },
+            .rsi => |p| {
+                const vals = try gpa.alloc(f64, n);
+                errdefer gpa.free(vals);
+                try indicators.Rsi.computeSlice(closes, p, vals);
+                const name = try std.fmt.allocPrint(gpa, "rsi_{d}", .{p});
+                try computed.append(gpa, .{ .name = name, .values = vals });
+            },
+            .macd => |m| {
+                const vm = try gpa.alloc(f64, n);
+                errdefer gpa.free(vm);
+                const vs = try gpa.alloc(f64, n);
+                errdefer gpa.free(vs);
+                const vh = try gpa.alloc(f64, n);
+                errdefer gpa.free(vh);
+                try indicators.Macd.computeSlice(closes, m.fast, m.slow, m.signal, vm, vs, vh);
+                try computed.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "macd_{d}_{d}_{d}", .{ m.fast, m.slow, m.signal }), .values = vm });
+                try computed.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "macd_sig_{d}_{d}_{d}", .{ m.fast, m.slow, m.signal }), .values = vs });
+                try computed.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "macd_hist_{d}_{d}_{d}", .{ m.fast, m.slow, m.signal }), .values = vh });
+            },
+            .bbands => |b| {
+                const vu = try gpa.alloc(f64, n);
+                errdefer gpa.free(vu);
+                const vm = try gpa.alloc(f64, n);
+                errdefer gpa.free(vm);
+                const vl = try gpa.alloc(f64, n);
+                errdefer gpa.free(vl);
+                try indicators.Bbands.computeSlice(gpa, closes, b.period, b.std_mult, vu, vm, vl);
+                try computed.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "bb_upper_{d}", .{b.period}), .values = vu });
+                try computed.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "bb_mid_{d}", .{b.period}), .values = vm });
+                try computed.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "bb_lower_{d}", .{b.period}), .values = vl });
+            },
+        }
+    }
+    const t1 = Io.Clock.now(.awake, io);
+    const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+
+    const extras = try gpa.alloc(store.ExtraColumn, computed.items.len);
+    defer gpa.free(extras);
+    for (computed.items, 0..) |c, idx| {
+        extras[idx] = .{ .name = c.name, .values = c.values };
+    }
+
+    if (std.mem.endsWith(u8, dst, ".alx")) {
+        try store.writeAlx(io, gpa, dst, ds.header.symbolSlice(), ds.header.interval_ms, &ds.series, extras, ds.header.compression);
+    } else {
+        if (std.fs.path.dirname(dst)) |parent| {
+            if (parent.len > 0) try Io.Dir.cwd().createDirPath(io, parent);
+        }
+        const f = try Io.Dir.cwd().createFile(io, dst, .{});
+        defer f.close(io);
+        var buf: [32 * 1024]u8 = undefined;
+        var fw = f.writer(io, &buf);
+        try store.exportCsv(&fw.interface, &ds.series, extras);
+        try fw.interface.flush();
+    }
+
+    try out.print(
+        "Computed {d} indicator column(s) over {d} candles in {d:.2} ms -> {s}\n",
+        .{ extras.len, n, elapsed_ms, dst },
+    );
+}
+
+fn cmdInspect(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
+    if (args.len < 1) {
+        try out.writeAll("Usage: alexandria inspect <INPUT.alx>\n");
+        std.process.exit(1);
+    }
+    const path = args[0];
+    var ds = try store.readAlx(io, gpa, path);
+    defer ds.deinit(gpa);
+
+    const n = ds.series.len();
+    const rep = ds.series.inspect(ds.header.interval_ms);
+    const uncomp_total = store.HEADER_SIZE + ds.header.payload_uncompressed_bytes;
+    const ratio: f64 = if (ds.file_size_bytes > 0)
+        @as(f64, @floatFromInt(uncomp_total)) / @as(f64, @floatFromInt(ds.file_size_bytes))
+    else
+        1.0;
+
+    try out.print("File:        {s}\n", .{path});
+    try out.print("Symbol:      {s}\n", .{ds.header.symbolSlice()});
+    try out.print("Rows:        {d} (synthetic: {d})\n", .{ n, rep.synthetic_count });
+    try out.print("Interval:    {d} ms\n", .{ds.header.interval_ms});
+    try out.print("Extra cols:  {d}\n", .{ds.extra_cols.len});
+    if (n > 0) {
+        const start_c = candle.epochMsToCivil(ds.series.open_time.items[0]);
+        const end_c = candle.epochMsToCivil(ds.series.open_time.items[n - 1]);
+        try out.print(
+            "Date range:  {d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z .. {d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z\n",
+            .{
+                start_c.year, start_c.month, start_c.day, start_c.hour, start_c.minute, start_c.second,
+                end_c.year,   end_c.month,   end_c.day,   end_c.hour,   end_c.minute,   end_c.second,
+            },
+        );
+    }
+    try out.print("Gaps:        {d} ({d} missing bars)\n", .{ rep.gap_count, rep.missing_bars });
+    try out.print("OHLC sanity: {s} (invalid={d}, non_monotonic={d})\n", .{
+        if (rep.invalid_ohlc_count == 0 and rep.non_monotonic_count == 0) "OK" else "FAILED",
+        rep.invalid_ohlc_count,
+        rep.non_monotonic_count,
+    });
+    try out.print("Compression: {s} | {d} bytes on disk ({d} raw, {d:.2}x ratio)\n", .{
+        @tagName(ds.header.compression),
+        ds.file_size_bytes,
+        uncomp_total,
+        ratio,
+    });
+}
+
+fn cmdExport(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
+    if (args.len < 1) {
+        try out.writeAll("Usage: alexandria export <INPUT.alx> --format csv|jsonl [--out <FILE>]\n");
+        std.process.exit(1);
+    }
+    const input_path = args[0];
+    var format: []const u8 = "csv";
+    var out_path: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--format") and i + 1 < args.len) {
+            i += 1;
+            format = args[i];
+        } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+            i += 1;
+            out_path = args[i];
+        }
+    }
+
+    var ds = try store.readAlx(io, gpa, input_path);
+    defer ds.deinit(gpa);
+
+    const extras = try gpa.alloc(store.ExtraColumn, ds.extra_cols.len);
+    defer gpa.free(extras);
+    for (ds.extra_cols, 0..) |*ec, idx| {
+        extras[idx] = .{ .name = ec.nameSlice(), .values = ec.values };
+    }
+
+    if (out_path) |dst| {
+        const f = try Io.Dir.cwd().createFile(io, dst, .{});
+        defer f.close(io);
+        var buf: [32 * 1024]u8 = undefined;
+        var fw = f.writer(io, &buf);
+        if (std.mem.eql(u8, format, "jsonl")) {
+            try store.exportJsonl(&fw.interface, &ds.series, extras);
+        } else {
+            try store.exportCsv(&fw.interface, &ds.series, extras);
+        }
+        try fw.interface.flush();
+    } else {
+        if (std.mem.eql(u8, format, "jsonl")) {
+            try store.exportJsonl(out, &ds.series, extras);
+        } else {
+            try store.exportCsv(out, &ds.series, extras);
+        }
+    }
+}
+
+fn cmdBench(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8) !void {
+    var n_rows: usize = 1_000_000;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--rows") and i + 1 < args.len) {
+            i += 1;
+            n_rows = try std.fmt.parseInt(usize, args[i], 10);
+        }
+    }
+
+    // Generate synthetic series with ~2% missing bars across periodic gaps
+    var raw: candle.CandleSeries = .empty;
+    defer raw.deinit(gpa);
+    try raw.ensureTotalCapacity(gpa, n_rows);
+
+    var prng = std.Random.Xoshiro256.init(1337);
+    const r = prng.random();
+    var price: f64 = 60_000.0;
+    var t_ms: i64 = 1704067200000;
+    var generated: usize = 0;
+
+    while (generated < n_rows) : (generated += 1) {
+        // Inject a 10-minute gap every 500 bars
+        if (generated > 0 and generated % 500 == 0) {
+            t_ms += 10 * 60_000;
+        }
+        const open = price;
+        const close = open * @exp(0.0012 * r.floatNorm(f64));
+        try raw.append(gpa, .{
+            .open_time = t_ms,
+            .open = open,
+            .high = @max(open, close) * 1.0002,
+            .low = @min(open, close) * 0.9998,
+            .close = close,
+            .volume = 10.0,
+        });
+        price = close;
+        t_ms += 60_000;
+    }
+
+    // 1. Benchmark Brownian Bridge gap repair
+    var rstats: janitor.RepairStats = .{};
+    const r_t0 = Io.Clock.now(.awake, io);
+    var repaired = try janitor.repairSeries(gpa, &raw, .{ .interval_ms = 60_000, .seed = 42 }, &rstats);
+    defer repaired.deinit(gpa);
+    const r_t1 = Io.Clock.now(.awake, io);
+    const repair_s = @as(f64, @floatFromInt(r_t0.durationTo(r_t1).nanoseconds)) / 1e9;
+    const repair_m_per_s = (@as(f64, @floatFromInt(repaired.len())) / 1e6) / repair_s;
+
+    const closes = repaired.close.items;
+    const m = closes.len;
+    const out1 = try gpa.alloc(f64, m);
+    defer gpa.free(out1);
+    const out2 = try gpa.alloc(f64, m);
+    defer gpa.free(out2);
+    const out3 = try gpa.alloc(f64, m);
+    defer gpa.free(out3);
+
+    // 2. Benchmark all 5 indicators individually + combined
+    const sma_t0 = Io.Clock.now(.awake, io);
+    try indicators.Sma.computeSlice(gpa, closes, 20, out1);
+    const sma_t1 = Io.Clock.now(.awake, io);
+    const sma_s = @as(f64, @floatFromInt(sma_t0.durationTo(sma_t1).nanoseconds)) / 1e9;
+    std.mem.doNotOptimizeAway(out1[m - 1]);
+
+    const ema_t0 = Io.Clock.now(.awake, io);
+    try indicators.Ema.computeSlice(closes, 20, out1);
+    const ema_t1 = Io.Clock.now(.awake, io);
+    const ema_s = @as(f64, @floatFromInt(ema_t0.durationTo(ema_t1).nanoseconds)) / 1e9;
+    std.mem.doNotOptimizeAway(out1[m - 1]);
+
+    const rsi_t0 = Io.Clock.now(.awake, io);
+    try indicators.Rsi.computeSlice(closes, 14, out1);
+    const rsi_t1 = Io.Clock.now(.awake, io);
+    const rsi_s = @as(f64, @floatFromInt(rsi_t0.durationTo(rsi_t1).nanoseconds)) / 1e9;
+    std.mem.doNotOptimizeAway(out1[m - 1]);
+
+    const macd_t0 = Io.Clock.now(.awake, io);
+    try indicators.Macd.computeSlice(closes, 12, 26, 9, out1, out2, out3);
+    const macd_t1 = Io.Clock.now(.awake, io);
+    const macd_s = @as(f64, @floatFromInt(macd_t0.durationTo(macd_t1).nanoseconds)) / 1e9;
+    std.mem.doNotOptimizeAway(out3[m - 1]);
+
+    const bb_t0 = Io.Clock.now(.awake, io);
+    try indicators.Bbands.computeSlice(gpa, closes, 20, 2.0, out1, out2, out3);
+    const bb_t1 = Io.Clock.now(.awake, io);
+    const bb_s = @as(f64, @floatFromInt(bb_t0.durationTo(bb_t1).nanoseconds)) / 1e9;
+    std.mem.doNotOptimizeAway(out1[m - 1]);
+
+    const total_ind_s = sma_s + ema_s + rsi_s + macd_s + bb_s;
+    const m_f = @as(f64, @floatFromInt(m)) / 1e6;
+
+    try out.print("Alexandria Benchmark ({d} repaired candles, {d} gaps / {d} synthetic bars)\n", .{ m, rstats.gaps_repaired, rstats.candles_inserted });
+    try out.print("  Gap Repair (Geometric BB): {d:7.2} M candles/s ({d:6.2} ms)\n", .{ repair_m_per_s, repair_s * 1e3 });
+    try out.print("  SMA(20):                   {d:7.2} M candles/s ({d:6.2} ms)\n", .{ m_f / sma_s, sma_s * 1e3 });
+    try out.print("  EMA(20):                   {d:7.2} M candles/s ({d:6.2} ms)\n", .{ m_f / ema_s, ema_s * 1e3 });
+    try out.print("  RSI(14) Wilder:            {d:7.2} M candles/s ({d:6.2} ms)\n", .{ m_f / rsi_s, rsi_s * 1e3 });
+    try out.print("  MACD(12,26,9):             {d:7.2} M candles/s ({d:6.2} ms)\n", .{ m_f / macd_s, macd_s * 1e3 });
+    try out.print("  Bollinger Bands(20,2):     {d:7.2} M candles/s ({d:6.2} ms)\n", .{ m_f / bb_s, bb_s * 1e3 });
+    try out.print("  All 5 Indicators Combined: {d:7.2} M candles/s ({d:6.2} ms)\n", .{ m_f / total_ind_s, total_ind_s * 1e3 });
+}
+
+test "cli indicator spec parser integration" {
+    const gpa = std.testing.allocator;
+    const specs = try indicators.parseSpecList(gpa, "rsi:14,ema:20,macd:12:26:9,bbands:20:2");
+    defer gpa.free(specs);
+    try std.testing.expectEqual(@as(usize, 4), specs.len);
+}
