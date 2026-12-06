@@ -1,6 +1,6 @@
 # Alexandria
 
-Standalone Zig 0.17 binary and library (`alexandria`) for acquiring, validating, storing, and computing gap-aware streaming technical indicators on 1-minute financial OHLCV data. Zero runtime dependencies, streaming I/O, and `< 10 MiB` peak RSS.
+Standalone Zig 0.17 binary and library (`alexandria`) for live-discovering, acquiring, validating, storing, and computing gap-aware streaming technical indicators on 1-minute financial OHLCV data. Zero hardcoded symbol maps, zero runtime dependencies, streaming I/O, and `< 10 MiB` peak RSS.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d.svg)](https://ziglang.org/)
@@ -33,14 +33,18 @@ zig build test --release=safe
 ## CLI Usage
 
 ```bash
-# 1. Snipe a monthly Binance 1m kline ZIP via HTTP Range + streaming deflate
+# 1. Discover symbols & scales live across Binance Vision S3 and Dukascopy (1,400+ instruments)
+alexandria discover BTC
+alexandria discover USA30
+
+# 2. Auto-discover source, resolve scale, fetch, and mark gap boundaries (zero hardcoded routing)
+alexandria fetch auto BTCUSDT --from 2024-01-01 --to 2024-01-07 --out ./data
+alexandria fetch auto USA30   --from 2024-12-10 --to 2024-12-10 --out ./data
+
+# 3. Direct source fetches
 alexandria fetch binance BTCUSDT --month 2024-01 --out ./data
-
-# 2. Fetch Dukascopy hourly .bi5 LZMA ticks and aggregate to OHLCV in O(1) memory
 alexandria fetch dukascopy USA30IDXUSD --from 2024-12-10 --to 2024-12-10 --interval 1m --out ./data
-
-# 3. Fetch HistData.com TradFi 1m semicolon CSV ZIP
-alexandria fetch tradfi US100 --year 2024 --month 01 --out ./data
+alexandria fetch tradfi NSXUSD --year 2024 --month 01 --out ./data
 
 # 4. Zero-leakage gap handling (default: --mode mask, zero price fabrication)
 alexandria repair ./us30.alx --mode mask --interval 60000 --out ./us30_masked.alx
@@ -85,15 +89,16 @@ By default, `alexandria indicators` runs with `--on-gap reset`, resetting warm-u
 
 | Module | Responsibility |
 | :--- | :--- |
+| `src/discovery.zig` | Live Dukascopy JSONP instrument catalog (1,400+ symbols & exact `pipValue / 10` scales) + Binance Vision S3 XML prefix discovery + live `HEAD` probing |
 | `src/candle.zig` | SoA `CandleSeries`, OHLCV validation, provenance bitmask flags, UTC civil date math |
 | `src/store.zig` | Columnar `.alx` format (64-byte header, SoA columns, raw-deflate compression, zero-copy `mmap` view), Hive partitioning (`year=YYYY/month=MM/symbol=SYM/part-0.alx`), CSV/JSONL exporters |
 | `src/janitor.zig` | Zero-leakage `mask` / causal `carry` gap policies, O(N+M) cross-source `spliceSeries`, and opt-in seeded Geometric Brownian Bridge (`--mode bridge`) |
 | `src/indicators.zig` | O(1) stateful streaming `Sma`, `Ema`, Wilder `Rsi`, `Macd`, and anchor-shifted `Bbands` with `OnGap.reset` boundary handling |
 | `src/harvester_binance.zig` | HTTP Range "Double-Tap" ZIP sniper (65 KiB tail EOCD -> Central Directory -> Local Header) + streaming `std.compress.flate` directly into `CandleSeries` |
-| `src/harvester_dukascopy.zig` | Pure-Zig `std.compress.lzma` `.bi5` decoder + big-endian 20-byte tick reader + O(1)-memory OHLCV aggregator |
+| `src/harvester_dukascopy.zig` | Pure-Zig `std.compress.lzma` `.bi5` decoder + big-endian 20-byte tick reader + O(1)-memory OHLCV aggregator backed by live catalog resolution |
 | `src/harvester_tradfi.zig` | Direct HistData.com HTTP fetch + ZIP inflate + zero-alloc `;` CSV parser |
 | `src/root.zig` | Public Zig module exports |
-| `src/main.zig` | Composable CLI entry point |
+| `src/main.zig` | Composable CLI entry point (`discover`, `fetch auto`, `repair`, `splice`, `indicators`, `inspect`, `export`, `bench`) |
 
 ## License
 

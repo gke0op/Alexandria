@@ -3,49 +3,12 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
 const candle = @import("candle.zig");
+const discovery = @import("discovery.zig");
 const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
 
 pub const DUKASCOPY_BASE_URL = "https://datafeed.dukascopy.com/datafeed";
 pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
-
-/// Resolve common aliases to canonical Dukascopy instrument codes.
-pub fn resolveSymbol(raw: []const u8, buf: *[32]u8) []const u8 {
-    var len: usize = 0;
-    for (raw) |ch| {
-        if (ch == '/' or ch == '-' or ch == '.') continue;
-        if (len < buf.len) {
-            buf[len] = std.ascii.toUpper(ch);
-            len += 1;
-        }
-    }
-    const key = buf[0..len];
-
-    if (std.mem.eql(u8, key, "US30") or std.mem.eql(u8, key, "DOW") or std.mem.eql(u8, key, "DJ30")) {
-        return "USA30IDXUSD";
-    }
-    if (std.mem.eql(u8, key, "US100") or std.mem.eql(u8, key, "NASDAQ")) {
-        return "USATECHIDXUSD";
-    }
-    if (std.mem.eql(u8, key, "US500") or std.mem.eql(u8, key, "SPX500")) {
-        return "USA500IDXUSD";
-    }
-    return key;
-}
-
-/// Dukascopy integer-to-price scale factor.
-pub fn pointValue(symbol: []const u8) f64 {
-    if (std.mem.eql(u8, symbol, "USA30IDXUSD") or
-        std.mem.eql(u8, symbol, "USA500IDXUSD") or
-        std.mem.eql(u8, symbol, "USATECHIDXUSD") or
-        std.mem.eql(u8, symbol, "USDJPY") or
-        std.mem.eql(u8, symbol, "BTCUSD") or
-        std.mem.eql(u8, symbol, "XAUUSD"))
-    {
-        return 0.001;
-    }
-    return 0.00001;
-}
 
 /// Raw 20-byte big-endian Dukascopy `.bi5` tick record (`>IIIff`).
 pub const Tick = struct {
@@ -182,23 +145,20 @@ pub const FetchStats = struct {
     hours_fetched: usize = 0,
     hours_empty: usize = 0,
     ticks_processed: u64 = 0,
+    point_value: f64 = 0.0,
 };
 
-/// Fetch Dukascopy `.bi5` hourly ticks for `[from_date, to_date]` inclusive and resample
-/// directly into OHLCV candles at `interval_ms` in O(1) streaming tick memory.
-pub fn fetchRange(
+/// Fetch Dukascopy `.bi5` hourly ticks using an explicit canonical `symbol` and `scale`.
+pub fn fetchRangeWithScale(
     io: Io,
     gpa: Allocator,
-    raw_symbol: []const u8,
+    symbol: []const u8,
+    scale: f64,
     from_date: candle.YearMonthDay,
     to_date: candle.YearMonthDay,
     interval_ms: i64,
     stats_out: ?*FetchStats,
 ) !CandleSeries {
-    var sym_buf: [32]u8 = undefined;
-    const sym = resolveSymbol(raw_symbol, &sym_buf);
-    const scale = pointValue(sym);
-
     const start_day = candle.daysFromCivil(from_date.year, from_date.month, from_date.day);
     const end_day = candle.daysFromCivil(to_date.year, to_date.month, to_date.day);
     if (end_day < start_day) return error.InvalidDateRange;
@@ -210,7 +170,7 @@ pub fn fetchRange(
     errdefer series.deinit(gpa);
 
     var agg = CandleAggregator.init(interval_ms);
-    var stats: FetchStats = .{};
+    var stats: FetchStats = .{ .point_value = scale };
 
     var bi5_aw = try Io.Writer.Allocating.initCapacity(gpa, 64 * 1024);
     defer bi5_aw.deinit();
@@ -228,7 +188,7 @@ pub fn fetchRange(
             const url = try std.fmt.bufPrint(
                 &url_buf,
                 "{s}/{s}/{d}/{d:0>2}/{d:0>2}/{d:0>2}h_ticks.bi5",
-                .{ DUKASCOPY_BASE_URL, sym, civil.year, civil.month - 1, civil.day, hour },
+                .{ DUKASCOPY_BASE_URL, symbol, civil.year, civil.month - 1, civil.day, hour },
             );
 
             bi5_aw.clearRetainingCapacity();
@@ -262,6 +222,35 @@ pub fn fetchRange(
     try agg.flush(gpa, &series);
     stats.ticks_processed = agg.ticks_processed;
     if (stats_out) |s| s.* = stats;
+    return series;
+}
+
+/// Zero-hardcoding Dukascopy fetch: discovers canonical instrument code and `point_value`
+/// dynamically from Dukascopy's live 1,400+ instrument catalog before streaming `.bi5` ticks.
+pub fn fetchRange(
+    io: Io,
+    gpa: Allocator,
+    query: []const u8,
+    from_date: candle.YearMonthDay,
+    to_date: candle.YearMonthDay,
+    interval_ms: i64,
+    point_value_override: ?f64,
+    resolved_code_out: ?*[]u8,
+    stats_out: ?*FetchStats,
+) !CandleSeries {
+    if (point_value_override) |pv| {
+        var norm_buf: [32]u8 = undefined;
+        const sym = discovery.normalizeAlphaNum(query, &norm_buf);
+        const series = try fetchRangeWithScale(io, gpa, sym, pv, from_date, to_date, interval_ms, stats_out);
+        if (resolved_code_out) |out_ptr| out_ptr.* = try gpa.dupe(u8, sym);
+        return series;
+    }
+
+    var resolved = try discovery.resolveDukascopyInstrument(io, gpa, query);
+    defer resolved.deinit(gpa);
+
+    const series = try fetchRangeWithScale(io, gpa, resolved.code, resolved.point_value, from_date, to_date, interval_ms, stats_out);
+    if (resolved_code_out) |out_ptr| out_ptr.* = try gpa.dupe(u8, resolved.code);
     return series;
 }
 

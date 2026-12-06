@@ -11,28 +11,17 @@ pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
 
 const LFH_SIG = [_]u8{ 0x50, 0x4b, 0x03, 0x04 };
 
-/// Resolve common index/commodity/FX aliases to HistData lowercase pair codes.
-pub fn resolveSymbol(raw: []const u8, buf: *[32]u8) []const u8 {
-    var upper: [32]u8 = undefined;
+/// Normalize any instrument identifier to HistData's lowercase alphanumeric pair format
+/// without a hardcoded symbol whitelist.
+pub fn normalizePair(raw: []const u8, buf: *[32]u8) []const u8 {
     var len: usize = 0;
     for (raw) |ch| {
-        if (ch == '/' or ch == '-') continue;
-        if (len < upper.len) {
-            upper[len] = std.ascii.toUpper(ch);
+        if (ch == '/' or ch == '-' or ch == '.' or ch == '_' or ch == ' ') continue;
+        if (len < buf.len) {
             buf[len] = std.ascii.toLower(ch);
             len += 1;
         }
     }
-    const key = upper[0..len];
-
-    if (std.mem.eql(u8, key, "US100") or std.mem.eql(u8, key, "NASDAQ") or std.mem.eql(u8, key, "NSXUSD")) return "nsxusd";
-    if (std.mem.eql(u8, key, "SPX") or std.mem.eql(u8, key, "SP500") or std.mem.eql(u8, key, "SPXUSD")) return "spxusd";
-    if (std.mem.eql(u8, key, "DAX") or std.mem.eql(u8, key, "GER40") or std.mem.eql(u8, key, "GRXEUR")) return "grxeur";
-    if (std.mem.eql(u8, key, "FTSE") or std.mem.eql(u8, key, "UK100") or std.mem.eql(u8, key, "UKXGBP")) return "ukxgbp";
-    if (std.mem.eql(u8, key, "NIKKEI") or std.mem.eql(u8, key, "NKX") or std.mem.eql(u8, key, "JPXJPY")) return "jpxjpy";
-    if (std.mem.eql(u8, key, "WTI") or std.mem.eql(u8, key, "WTIUSD")) return "wtiusd";
-    if (std.mem.eql(u8, key, "BRENT") or std.mem.eql(u8, key, "BCOUSD")) return "bcousd";
-    if (std.mem.eql(u8, key, "GOLD") or std.mem.eql(u8, key, "XAUUSD")) return "xauusd";
     return buf[0..len];
 }
 
@@ -162,7 +151,7 @@ pub fn fetchTradFi(
     month: ?u8,
 ) !CandleSeries {
     var sym_buf: [32]u8 = undefined;
-    const pair = resolveSymbol(raw_symbol, &sym_buf);
+    const pair = normalizePair(raw_symbol, &sym_buf);
 
     var upper_pair_buf: [32]u8 = undefined;
     for (pair, 0..) |ch, i| upper_pair_buf[i] = std.ascii.toUpper(ch);
@@ -278,6 +267,6 @@ test "harvester_tradfi: zero-alloc semicolon CSV & ZIP inflate parser" {
     try std.testing.expectApproxEqAbs(@as(f64, 16834.00), series.close.items[1], 1e-9);
 
     var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("nsxusd", resolveSymbol("US100", &buf));
-    try std.testing.expectEqualStrings("xauusd", resolveSymbol("GOLD", &buf));
+    try std.testing.expectEqualStrings("eurusd", normalizePair("EUR/USD", &buf));
+    try std.testing.expectEqualStrings("nsxusd", normalizePair("NSX-USD", &buf));
 }
