@@ -1,9 +1,11 @@
 # Alexandria
 
-Standalone Zig 0.17 binary and library (`alexandria`) for live-discovering, acquiring, validating, storing, and computing gap-aware streaming technical indicators on 1-minute financial OHLCV data. Zero hardcoded symbol maps, zero look-ahead gap fabrication, zero runtime dependencies, streaming I/O, and `< 10 MiB` peak RSS.
+Standalone Zig 0.17 binary and library (`alexandria`) for live-discovering, acquiring, validating, storing, and computing gap-aware streaming technical indicators on 1-minute financial OHLCV data. Zero hardcoded symbol maps, zero look-ahead gap fabrication, zero runtime dependencies, streaming I/O, and `< 14 MiB` peak RSS.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d.svg)](https://ziglang.org/)
+[![CI](https://img.shields.io/github/actions/workflow/status/gke0op/Alexandria/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/gke0op/Alexandria/actions/workflows/ci.yml)
+[![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d?style=flat-square)](https://ziglang.org/)
+[![Version](https://img.shields.io/badge/ALX1-v2.0.0-00d4ff?style=flat-square)](schema.json)
+[![License: MIT](https://img.shields.io/badge/license-MIT-44ff88?style=flat-square)](LICENSE)
 
 ## Build & Install
 
