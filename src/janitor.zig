@@ -22,19 +22,12 @@ pub const GapMode = enum {
 };
 
 pub const RepairOptions = struct {
-    /// Gap policy (default: `.mask` — zero fabrication, zero look-ahead).
     mode: GapMode = .mask,
-    /// Expected candle interval in milliseconds (default: 60,000 = 1 minute).
     interval_ms: i64 = 60_000,
-    /// For `.carry` mode: maximum missing bars to fill causally before treating as a hard boundary.
     max_gap_bars: usize = 5,
-    /// For `.mask` mode: emit explicit NaN sentinel rows (`FLAG_MISSING`) to keep a dense fixed-stride grid.
     emit_nan_grid: bool = false,
-    /// For `.bridge` mode: preceding bars used to estimate local realized log-return volatility.
     lookback: usize = 100,
-    /// For `.bridge` mode: deterministic seed for Xoshiro256 PRNG.
     seed: u64 = 42,
-    /// For `.bridge` mode: scale factor for synthetic intrabar high/low wick extension relative to sigma.
     wick_scale: f64 = 0.25,
 };
 
@@ -83,13 +76,12 @@ pub fn localLogVolatility(closes: []const f64, end_idx: usize, lookback: usize) 
 
 /// Generate a correlated Geometric Brownian Bridge in log-price space (simulation / stress-test only).
 pub fn generateGeometricBridge(
-    gpa: Allocator,
     start_price: f64,
     end_price: f64,
     sigma: f64,
     rand: std.Random,
     out_prices: []f64,
-) !void {
+) void {
     const n_steps = out_prices.len;
     if (n_steps == 0) return;
 
@@ -108,7 +100,6 @@ pub fn generateGeometricBridge(
     const log_b = @log(end_price);
     const log_diff = log_b - log_a;
 
-    _ = gpa;
     var w: f64 = 0.0;
     for (0..n_steps) |idx| {
         w += rand.floatNorm(f64);
@@ -153,7 +144,6 @@ pub fn repairSeries(
     const interval_ms = opts.interval_ms;
     const gap_threshold = @divTrunc(interval_ms * 3, 2);
 
-    // Pre-scan to size result accurately in one allocation.
     var total_insert: usize = 0;
     for (1..n) |i| {
         const delta = src.open_time.items[i] - src.open_time.items[i - 1];
@@ -239,7 +229,7 @@ pub fn repairSeries(
                     .bridge => {
                         try scratch.resize(gpa, n_missing);
                         const sigma = localLogVolatility(src.close.items, i - 1, opts.lookback);
-                        try generateGeometricBridge(gpa, prev.close, curr.open, sigma, rand, scratch.items);
+                        generateGeometricBridge(prev.close, curr.open, sigma, rand, scratch.items);
 
                         var prev_close = prev.close;
                         for (0..n_missing) |k| {
@@ -364,10 +354,6 @@ pub fn spliceSeries(
     if (stats_out) |s| s.* = stats;
     return result;
 }
-
-// ============================================================================
-// Gap Policy, Splice & Statistical Bridge Tests
-// ============================================================================
 
 test "janitor: mask mode (zero fabrication) & optional dense NaN grid" {
     const gpa = std.testing.allocator;
@@ -507,7 +493,6 @@ test "janitor: opt-in bridge mode determinism & OHLC invariants" {
 }
 
 test "janitor: statistical bridge variance & endpoint pinning" {
-    const gpa = std.testing.allocator;
     const n_steps: usize = 50;
     const t_total: f64 = @floatFromInt(n_steps + 1);
     const start_p: f64 = 100.0;
@@ -531,7 +516,7 @@ test "janitor: statistical bridge variance & endpoint pinning" {
     const drift_per_step = (@log(end_p) - @log(start_p)) / t_total;
 
     for (0..trials) |_| {
-        try generateGeometricBridge(gpa, start_p, end_p, sigma, rand, &path);
+        generateGeometricBridge(start_p, end_p, sigma, rand, &path);
 
         var prev_log = @log(start_p);
         for (path) |p| {

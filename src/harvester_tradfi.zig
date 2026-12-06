@@ -7,7 +7,7 @@ const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
 
 pub const HISTDATA_BASE = "https://www.histdata.com";
-pub const USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)";
+pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
 
 const LFH_SIG = [_]u8{ 0x50, 0x4b, 0x03, 0x04 };
 
@@ -246,7 +246,6 @@ test "harvester_tradfi: zero-alloc semicolon CSV & ZIP inflate parser" {
         "20240102 000200;16828.75;16835.00;16827.50;16834.00;98\n" ++
         "20240201 000100;17100.00;17105.00;17095.00;17102.00;50\n";
 
-    // Build a minimal valid ZIP containing a deflate-compressed .csv entry
     var comp_aw = try Io.Writer.Allocating.initCapacity(gpa, 1024);
     defer comp_aw.deinit();
     const c_win = try gpa.alloc(u8, std.compress.flate.max_window_len);
@@ -261,7 +260,7 @@ test "harvester_tradfi: zero-alloc semicolon CSV & ZIP inflate parser" {
     defer zip_aw.deinit();
     var lfh: [30]u8 = @splat(0);
     @memcpy(lfh[0..4], &LFH_SIG);
-    std.mem.writeInt(u16, lfh[8..10], 8, .little); // deflate
+    std.mem.writeInt(u16, lfh[8..10], 8, .little);
     std.mem.writeInt(u32, lfh[18..22], @intCast(comp_bytes.len), .little);
     std.mem.writeInt(u32, lfh[22..26], @intCast(csv_data.len), .little);
     std.mem.writeInt(u16, lfh[26..28], @intCast(entry_name.len), .little);
@@ -273,7 +272,6 @@ test "harvester_tradfi: zero-alloc semicolon CSV & ZIP inflate parser" {
     defer series.deinit(gpa);
     try parseHistDataZipBytes(gpa, zip_aw.written(), &series, 1);
 
-    // Month filter = 1 should keep only the 2 January rows
     try std.testing.expectEqual(@as(usize, 2), series.len());
     try std.testing.expectEqual(candle.dateToEpochMs(2024, 1, 2, 0, 1, 0, 0), series.open_time.items[0]);
     try std.testing.expectApproxEqAbs(@as(f64, 16828.75), series.close.items[0], 1e-9);

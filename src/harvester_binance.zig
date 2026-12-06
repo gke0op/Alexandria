@@ -7,7 +7,7 @@ const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
 
 pub const BINANCE_VISION_BASE = "https://data.binance.vision/data/spot/monthly/klines";
-pub const USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)";
+pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
 
 const EOCD_SIG = [_]u8{ 0x50, 0x4b, 0x05, 0x06 };
 const CD_SIG = [_]u8{ 0x50, 0x4b, 0x01, 0x02 };
@@ -26,7 +26,6 @@ pub fn parseBinanceCsvLine(line_raw: []const u8) !?Candle {
     const line = std.mem.trim(u8, line_raw, " \t\r\n");
     if (line.len == 0) return null;
 
-    // Skip optional header row if present
     if (!std.ascii.isDigit(line[0])) return null;
 
     var it = std.mem.splitScalar(u8, line, ',');
@@ -38,7 +37,6 @@ pub fn parseBinanceCsvLine(line_raw: []const u8) !?Candle {
     const v_str = it.next() orelse return error.MalformedCsvLine;
 
     var open_time = try std.fmt.parseInt(i64, ts_str, 10);
-    // Binance switched some 2025+ spot klines to microseconds (16 digits).
     if (open_time > 10_000_000_000_000) {
         open_time = @divTrunc(open_time, 1000);
     }
@@ -129,7 +127,6 @@ pub fn snipeZipEntryLocation(
     const tail = try fetchRangeBytes(client, gpa, url, start_byte, file_size - 1);
     defer gpa.free(tail);
 
-    // Search backwards for EOCD signature (0x06054b50)
     const eocd_idx = std.mem.lastIndexOf(u8, tail, &EOCD_SIG) orelse return error.EocdNotFound;
     if (eocd_idx + 22 > tail.len) return error.TruncatedEocd;
 
@@ -147,7 +144,6 @@ pub fn snipeZipEntryLocation(
         break :blk fetched;
     };
 
-    // Walk Central Directory headers
     var off: usize = 0;
     while (off + 46 <= cd_data.len) {
         if (!std.mem.eql(u8, cd_data[off .. off + 4], &CD_SIG)) break;
@@ -163,7 +159,6 @@ pub fn snipeZipEntryLocation(
         const entry_name = cd_data[off + 46 .. off + 46 + name_len];
 
         if (std.mem.eql(u8, entry_name, target_filename)) {
-            // Micro-fetch Local File Header (30 bytes minimum) to compute exact data offset
             const lfh_end = @min(file_size - 1, lfh_offset + 63);
             const lfh = try fetchRangeBytes(client, gpa, url, lfh_offset, lfh_end);
             defer gpa.free(lfh);
@@ -273,7 +268,6 @@ test "harvester_binance: streaming deflate + CSV parser (ms and us timestamps)" 
         "1704067200000,42283.58,42298.62,42261.02,42298.61,35.92724,1704067259999,1519100.0,1000,15.0,634000.0,0\n" ++
         "1704067260000000,42298.62,42320.00,42290.00,42315.50,28.10000,1704067319999999,1188000.0,800,12.0,507000.0,0\n";
 
-    // Compress into raw deflate stream and verify zero-full-buffer streaming inflate -> CandleSeries
     var compressed = try Io.Writer.Allocating.initCapacity(gpa, 1024);
     defer compressed.deinit();
     const c_win = try gpa.alloc(u8, std.compress.flate.max_window_len);

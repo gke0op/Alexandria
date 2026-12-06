@@ -7,7 +7,7 @@ const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
 
 pub const DUKASCOPY_BASE_URL = "https://datafeed.dukascopy.com/datafeed";
-pub const USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)";
+pub const USER_AGENT = "Alexandria/2.0 (+https://github.com/gke0op/Alexandria)";
 
 /// Resolve common aliases to canonical Dukascopy instrument codes.
 pub fn resolveSymbol(raw: []const u8, buf: *[32]u8) []const u8 {
@@ -139,6 +139,9 @@ pub fn decodeBi5Stream(
     agg: *CandleAggregator,
     out: *CandleSeries,
 ) !void {
+    // Note: `std.compress.lzma.Decompress.initOptions` takes ownership of `dec_buf`
+    // and frees it inside `lzma_dec.deinit()` (`gpa.free(d.reader.buffer)`).
+    // We only free `dec_buf` in the `catch` path if `initOptions` fails before taking ownership.
     const dec_buf = try gpa.alloc(u8, 16 * 1024);
     var lzma_dec = std.compress.lzma.Decompress.initOptions(
         r,
@@ -209,7 +212,6 @@ pub fn fetchRange(
     var agg = CandleAggregator.init(interval_ms);
     var stats: FetchStats = .{};
 
-    // Reusable ~64 KiB buffer for compressed hourly .bi5 payload (avoids keep-alive desync & per-hour allocs).
     var bi5_aw = try Io.Writer.Allocating.initCapacity(gpa, 64 * 1024);
     defer bi5_aw.deinit();
 
@@ -266,11 +268,10 @@ pub fn fetchRange(
 test "harvester_dukascopy: 20-byte big-endian tick decode & O(1) OHLCV aggregator" {
     const gpa = std.testing.allocator;
 
-    // Encode 3 synthetic big-endian ticks across 2 minutes
     var raw: [20]u8 = undefined;
-    std.mem.writeInt(u32, raw[0..4], 10_000, .big); // +10s
-    std.mem.writeInt(u32, raw[4..8], 44_001_000, .big); // ask = 44001.000
-    std.mem.writeInt(u32, raw[8..12], 43_999_000, .big); // bid = 43999.000 -> mid = 44000.0
+    std.mem.writeInt(u32, raw[0..4], 10_000, .big);
+    std.mem.writeInt(u32, raw[4..8], 44_001_000, .big);
+    std.mem.writeInt(u32, raw[8..12], 43_999_000, .big);
     std.mem.writeInt(u32, raw[12..16], @bitCast(@as(f32, 1.5)), .big);
     std.mem.writeInt(u32, raw[16..20], @bitCast(@as(f32, 2.5)), .big);
 
