@@ -151,6 +151,13 @@ pub fn repairSeries(
                                     .flags = candle.FLAG_CARRY_FORWARD,
                                 });
                             }
+                            const last_ts = prev.open_time + @as(i64, @intCast(n_missing)) * interval_ms;
+                            if (curr.open_time - last_ts <= gap_threshold) {
+                                curr.flags &= ~candle.FLAG_GAP_BOUNDARY;
+                            } else {
+                                curr.flags |= candle.FLAG_GAP_BOUNDARY;
+                                stats.gaps_marked_boundary += 1;
+                            }
                             stats.gaps_repaired += 1;
                             stats.candles_inserted += n_missing;
                         } else {
@@ -223,6 +230,8 @@ pub fn spliceSeries(
                 if (fb_bar.open_time - last_emitted_ts > gap_threshold) {
                     fb_bar.flags |= candle.FLAG_GAP_BOUNDARY;
                     stats.residual_boundaries += 1;
+                } else {
+                    fb_bar.flags &= ~candle.FLAG_GAP_BOUNDARY;
                 }
                 try result.append(gpa, fb_bar);
                 last_emitted_ts = fb_bar.open_time;
@@ -232,6 +241,8 @@ pub fn spliceSeries(
             if (curr.open_time - last_emitted_ts > gap_threshold) {
                 curr.flags |= candle.FLAG_GAP_BOUNDARY;
                 stats.residual_boundaries += 1;
+            } else {
+                curr.flags &= ~candle.FLAG_GAP_BOUNDARY;
             }
         }
 
@@ -301,7 +312,43 @@ test "janitor: causal carry-forward respects max_gap_bars with zero look-ahead" 
         try std.testing.expectEqual(@as(f64, 100.0), out.close.items[idx]);
         try std.testing.expectEqual(@as(f64, 0.0), out.volume.items[idx]);
     }
+    try std.testing.expect(!out.isGapBoundary(3));
     try std.testing.expect(out.isGapBoundary(4));
+}
+
+test "janitor: carry and splice clear stale FLAG_GAP_BOUNDARY on healed gaps" {
+    const gpa = std.testing.allocator;
+    var raw: CandleSeries = .empty;
+    defer raw.deinit(gpa);
+
+    try raw.append(gpa, .{ .open_time = 0, .open = 100, .high = 101, .low = 99, .close = 100, .volume = 10 });
+    try raw.append(gpa, .{ .open_time = 180_000, .open = 102, .high = 103, .low = 101, .close = 102, .volume = 10 });
+    try raw.append(gpa, .{ .open_time = 840_000, .open = 110, .high = 111, .low = 109, .close = 110, .volume = 10 });
+
+    var pre_masked = try repairSeries(gpa, &raw, .{ .mode = .mask, .interval_ms = 60_000 }, null);
+    defer pre_masked.deinit(gpa);
+    try std.testing.expect(pre_masked.isGapBoundary(1));
+    try std.testing.expect(pre_masked.isGapBoundary(2));
+
+    var carried = try repairSeries(gpa, &pre_masked, .{ .mode = .carry, .interval_ms = 60_000, .max_gap_bars = 5 }, null);
+    defer carried.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 5), carried.len());
+    try std.testing.expect(!carried.isGapBoundary(3));
+    try std.testing.expect(carried.isGapBoundary(4));
+
+    var fb: CandleSeries = .empty;
+    defer fb.deinit(gpa);
+    try fb.append(gpa, .{ .open_time = 60_000, .open = 100.5, .high = 101, .low = 100, .close = 100.5, .volume = 5, .flags = candle.FLAG_GAP_BOUNDARY });
+    try fb.append(gpa, .{ .open_time = 120_000, .open = 101.5, .high = 102, .low = 101, .close = 101.5, .volume = 6 });
+
+    var st: SpliceStats = .{};
+    var spliced = try spliceSeries(gpa, &pre_masked, &fb, 60_000, &st);
+    defer spliced.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 5), spliced.len());
+    try std.testing.expectEqual(@as(usize, 1), st.residual_boundaries);
+    try std.testing.expect(!spliced.isGapBoundary(1));
+    try std.testing.expect(!spliced.isGapBoundary(3));
+    try std.testing.expect(spliced.isGapBoundary(4));
 }
 
 test "janitor: cross-source splice patches real bars and flags residual boundaries" {

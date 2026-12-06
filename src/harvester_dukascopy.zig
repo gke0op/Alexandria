@@ -139,9 +139,18 @@ pub fn decodeBi5Stream(
 pub const FetchStats = struct {
     hours_fetched: usize = 0,
     hours_empty: usize = 0,
+    hours_failed: usize = 0,
     ticks_processed: u64 = 0,
     point_value: f64 = 0.0,
 };
+
+fn sleepBackoffMs(io: Io, ms: i96) void {
+    const dur: Io.Clock.Duration = .{
+        .clock = .awake,
+        .raw = .{ .nanoseconds = ms * std.time.ns_per_ms },
+    };
+    dur.sleep(io) catch {};
+}
 
 pub fn fetchRangeWithScale(
     io: Io,
@@ -169,6 +178,9 @@ pub fn fetchRangeWithScale(
     var bi5_aw = try Io.Writer.Allocating.initCapacity(gpa, 64 * 1024);
     defer bi5_aw.deinit();
 
+    const max_attempts: usize = 2;
+    const retry_backoff_ms: i96 = 1500;
+
     var day = start_day;
     while (day <= end_day) : (day += 1) {
         const day_epoch_ms = day * 86_400_000;
@@ -185,32 +197,60 @@ pub fn fetchRangeWithScale(
                 .{ DUKASCOPY_BASE_URL, symbol, civil.year, civil.month - 1, civil.day, hour },
             );
 
-            bi5_aw.clearRetainingCapacity();
-            const res = client.fetch(.{
-                .location = .{ .url = url },
-                .method = .GET,
-                .response_writer = &bi5_aw.writer,
-                .extra_headers = &.{
-                    .{ .name = "User-Agent", .value = USER_AGENT },
-                },
-            }) catch {
-                stats.hours_empty += 1;
-                continue;
-            };
+            var attempt: usize = 0;
+            while (attempt < max_attempts) : (attempt += 1) {
+                if (attempt > 0) sleepBackoffMs(io, retry_backoff_ms);
 
-            const compressed = bi5_aw.written();
-            if (res.status != .ok or compressed.len == 0) {
-                stats.hours_empty += 1;
-                continue;
+                bi5_aw.clearRetainingCapacity();
+                const res = client.fetch(.{
+                    .location = .{ .url = url },
+                    .method = .GET,
+                    .response_writer = &bi5_aw.writer,
+                    .extra_headers = &.{
+                        .{ .name = "User-Agent", .value = USER_AGENT },
+                        .{ .name = "Referer", .value = "https://freeserv.dukascopy.com/" },
+                    },
+                }) catch {
+                    if (attempt + 1 == max_attempts) stats.hours_failed += 1;
+                    continue;
+                };
+
+                const code_num = @intFromEnum(res.status);
+                if (res.status == .not_found) {
+                    stats.hours_empty += 1;
+                    break;
+                }
+                if (res.status == .too_many_requests or code_num >= 500) {
+                    if (attempt + 1 == max_attempts) stats.hours_failed += 1;
+                    continue;
+                }
+                if (res.status != .ok) {
+                    stats.hours_failed += 1;
+                    break;
+                }
+
+                const compressed = bi5_aw.written();
+                if (compressed.len == 0) {
+                    stats.hours_empty += 1;
+                    break;
+                }
+
+                var fixed_r = Io.Reader.fixed(compressed);
+                decodeBi5Stream(&fixed_r, gpa, hour_epoch_ms, scale, &agg, &series) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        if (attempt + 1 == max_attempts) stats.hours_failed += 1;
+                        continue;
+                    },
+                };
+                stats.hours_fetched += 1;
+                break;
             }
-
-            var fixed_r = Io.Reader.fixed(compressed);
-            decodeBi5Stream(&fixed_r, gpa, hour_epoch_ms, scale, &agg, &series) catch {
-                stats.hours_empty += 1;
-                continue;
-            };
-            stats.hours_fetched += 1;
         }
+    }
+
+    if (stats.hours_fetched == 0 and stats.hours_failed > 0) {
+        return error.DukascopyUpstreamUnavailable;
     }
 
     try agg.flush(gpa, &series);
@@ -280,5 +320,6 @@ test "harvester_dukascopy: 20-byte big-endian tick decode & O(1) OHLCV aggregato
     try std.testing.expectApproxEqAbs(@as(f64, 43980.0), series.low.items[0], 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 43980.0), series.close.items[0], 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 9.0), series.volume.items[0], 1e-9);
+    try std.testing.expectEqual(base_ms + 60_000, series.open_time.items[1]);
     try std.testing.expectEqual(base_ms + 60_000, series.open_time.items[1]);
 }

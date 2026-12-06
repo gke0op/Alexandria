@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
 const candle = @import("candle.zig");
+const discovery = @import("discovery.zig");
 const USER_AGENT = @import("root.zig").USER_AGENT;
 const Candle = candle.Candle;
 const CandleSeries = candle.CandleSeries;
@@ -179,9 +180,8 @@ pub fn fetchMonthlyKlines(
     interval: []const u8,
 ) !CandleSeries {
     var upper_buf: [32]u8 = undefined;
-    if (symbol.len > upper_buf.len) return error.SymbolTooLong;
-    for (symbol, 0..) |ch, i| upper_buf[i] = std.ascii.toUpper(ch);
-    const sym = upper_buf[0..symbol.len];
+    const sym = discovery.normalizeAlphaNum(symbol, &upper_buf);
+    if (sym.len == 0) return error.InvalidSymbol;
 
     const url = try std.fmt.allocPrint(
         gpa,

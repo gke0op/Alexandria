@@ -216,13 +216,16 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
 
         // 1. Live probe Binance Vision S3 and iterate across every month in [from_d, to_d]
         if (discovery.probeBinanceMonthly(io, gpa, symbol, from_d.year, from_d.month, interval_str)) {
+            var norm_buf: [32]u8 = undefined;
+            const norm_sym = discovery.normalizeAlphaNum(symbol, &norm_buf);
+
             var combined: candle.CandleSeries = .empty;
             defer combined.deinit(gpa);
 
             var cur_y = from_d.year;
             var cur_m = from_d.month;
             while (cur_y < to_d.year or (cur_y == to_d.year and cur_m <= to_d.month)) {
-                var monthly = try binance.fetchMonthlyKlines(io, gpa, symbol, cur_y, cur_m, interval_str);
+                var monthly = try binance.fetchMonthlyKlines(io, gpa, norm_sym, cur_y, cur_m, interval_str);
                 defer monthly.deinit(gpa);
                 for (0..monthly.len()) |idx| {
                     const c = monthly.get(idx);
@@ -243,12 +246,12 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
 
             const t1 = Io.Clock.now(.awake, io);
             const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
-            const out_path = try writeSeriesOutput(io, gpa, out_dir, symbol, from_d.year, from_d.month, interval_ms, &masked, compression);
+            const out_path = try writeSeriesOutput(io, gpa, out_dir, norm_sym, from_d.year, from_d.month, interval_ms, &masked, compression);
             defer gpa.free(out_path);
 
             try out.print(
                 "[auto -> binance] {s} {s}..{s} ({s}): {d} candles in {d:.1} ms -> {s}\n",
-                .{ symbol, fs, ts, interval_str, masked.len(), elapsed_ms, out_path },
+                .{ norm_sym, fs, ts, interval_str, masked.len(), elapsed_ms, out_path },
             );
             return;
         }
@@ -269,8 +272,8 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
         defer gpa.free(out_path);
 
         try out.print(
-            "[auto -> dukascopy] {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles in {d:.1} ms -> {s}\n",
-            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, masked.len(), elapsed_ms, out_path },
+            "[auto -> dukascopy] {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ({d}h ok, {d}h empty, {d}h err) in {d:.1} ms -> {s}\n",
+            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, masked.len(), fstats.hours_fetched, fstats.hours_empty, fstats.hours_failed, elapsed_ms, out_path },
         );
     } else if (std.mem.eql(u8, source, "binance")) {
         const ms = month_str orelse {
@@ -278,20 +281,22 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
             std.process.exit(1);
         };
         const ym = try candle.parseYyyyMm(ms);
+        var norm_buf: [32]u8 = undefined;
+        const norm_sym = discovery.normalizeAlphaNum(symbol, &norm_buf);
 
         const t0 = Io.Clock.now(.awake, io);
-        var series = try binance.fetchMonthlyKlines(io, gpa, symbol, ym.year, ym.month, interval_str);
+        var series = try binance.fetchMonthlyKlines(io, gpa, norm_sym, ym.year, ym.month, interval_str);
         defer series.deinit(gpa);
         const t1 = Io.Clock.now(.awake, io);
         const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
 
-        const out_path = try writeSeriesOutput(io, gpa, out_dir, symbol, ym.year, ym.month, interval_ms, &series, compression);
+        const out_path = try writeSeriesOutput(io, gpa, out_dir, norm_sym, ym.year, ym.month, interval_ms, &series, compression);
         defer gpa.free(out_path);
 
         const rep = series.inspect(interval_ms);
         try out.print(
             "Fetched Binance {s} {d}-{d:0>2} ({s}): {d} candles in {d:.1} ms | gaps={d} invalid_ohlc={d} -> {s}\n",
-            .{ symbol, ym.year, ym.month, interval_str, series.len(), elapsed_ms, rep.gap_count, rep.invalid_ohlc_count, out_path },
+            .{ norm_sym, ym.year, ym.month, interval_str, series.len(), elapsed_ms, rep.gap_count, rep.invalid_ohlc_count, out_path },
         );
     } else if (std.mem.eql(u8, source, "dukascopy")) {
         const fs = from_str orelse {
@@ -316,8 +321,8 @@ fn cmdFetch(io: Io, gpa: Allocator, out: *Io.Writer, args: []const [:0]const u8)
 
         const rep = series.inspect(interval_ms);
         try out.print(
-            "Fetched Dukascopy {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ({d}h ok, {d}h empty) in {d:.1} ms | invalid_ohlc={d} -> {s}\n",
-            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, series.len(), fstats.hours_fetched, fstats.hours_empty, elapsed_ms, rep.invalid_ohlc_count, out_path },
+            "Fetched Dukascopy {s} (scale={d}) {s}..{s} ({s}): {d} ticks -> {d} candles ({d}h ok, {d}h empty, {d}h err) in {d:.1} ms | invalid_ohlc={d} -> {s}\n",
+            .{ resolved_code, fstats.point_value, fs, ts, interval_str, fstats.ticks_processed, series.len(), fstats.hours_fetched, fstats.hours_empty, fstats.hours_failed, elapsed_ms, out_path },
         );
     } else {
         try out.print("Unknown fetch source: {s} (expected auto|binance|dukascopy)\n", .{source});
