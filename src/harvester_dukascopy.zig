@@ -321,5 +321,4 @@ test "harvester_dukascopy: 20-byte big-endian tick decode & O(1) OHLCV aggregato
     try std.testing.expectApproxEqAbs(@as(f64, 43980.0), series.close.items[0], 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 9.0), series.volume.items[0], 1e-9);
     try std.testing.expectEqual(base_ms + 60_000, series.open_time.items[1]);
-    try std.testing.expectEqual(base_ms + 60_000, series.open_time.items[1]);
 }
